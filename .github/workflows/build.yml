@@ -13,7 +13,9 @@ jobs:
     - name: Install Tools
       run: |
         python -m pip install --upgrade pip
-        pip install pyinstaller==6.3.0 pyarmor
+        pip install pyinstaller==6.3.0 pyarmor==9.1.7
+    - name: Show PyArmor version
+      run: pyarmor --version
     - name: Install Requirements
       run: |
         pip install --only-binary=:all: -r requirements.txt
@@ -22,9 +24,19 @@ jobs:
         PYTHONUTF8: "1"
         PYTHONIOENCODING: "utf-8"
       run: |
-        # 1. PyArmor encrypts your code into dist/engine.py
-        pyarmor gen engine.py
-        
+        # 1. PyArmor obfuscates engine.py AND the pocketoptionapi_async
+        #    library into dist/ (both were previously shipped unprotected —
+        #    only engine.py was ever actually obfuscated before this)
+        pyarmor gen -O dist -r engine.py pocketoptionapi_async
+
+        # 1b. Fail loudly here rather than letting engine.spec silently fall
+        #     back to bundling the raw, readable library if this step
+        #     didn't produce what it should have.
+        if (-not (Test-Path "dist/pocketoptionapi_async")) {
+          Write-Error "PyArmor did not produce dist/pocketoptionapi_async — stopping before an unprotected build gets shipped."
+          exit 1
+        }
+
         # 2. PyInstaller builds it using the smart spec file paths
         pyinstaller engine.spec
     - name: Upload Finished EXE
