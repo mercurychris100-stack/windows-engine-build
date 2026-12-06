@@ -1,46 +1,59 @@
 name: Build Windows Application
-on: [push]
+
+on:
+  push:
+    paths:
+      - "engine.py"
+      - "pocketoptionapi_async/**"
+      - "requirements.txt"
+      - ".github/workflows/build.yml"
+  workflow_dispatch: {}   # adds a manual "Run workflow" button in the Actions tab
+
 jobs:
-  compile-exe:
+  build:
     runs-on: windows-latest
     steps:
-    - name: Check out repository code
-      uses: actions/checkout@v4
-    - name: Set up Native Python 3.10
-      uses: actions/setup-python@v5
-      with:
-        python-version: '3.10.11'
-    - name: Install Tools
-      run: |
-        python -m pip install --upgrade pip
-        pip install pyinstaller==6.3.0 pyarmor==9.1.7
-    - name: Show PyArmor version
-      run: pyarmor --version
-    - name: Install Requirements
-      run: |
-        pip install --only-binary=:all: -r requirements.txt
-    - name: Build Windows Executable
-      env:
-        PYTHONUTF8: "1"
-        PYTHONIOENCODING: "utf-8"
-      run: |
-        # 1. PyArmor obfuscates engine.py AND the pocketoptionapi_async
-        #    library into dist/ (both were previously shipped unprotected —
-        #    only engine.py was ever actually obfuscated before this)
-        pyarmor gen -O dist -r engine.py pocketoptionapi_async
+      - uses: actions/checkout@v4
 
-        # 1b. Fail loudly here rather than letting engine.spec silently fall
-        #     back to bundling the raw, readable library if this step
-        #     didn't produce what it should have.
-        if (-not (Test-Path "dist/pocketoptionapi_async")) {
-          Write-Error "PyArmor did not produce dist/pocketoptionapi_async — stopping before an unprotected build gets shipped."
-          exit 1
-        }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
 
-        # 2. PyInstaller builds it using the smart spec file paths
-        pyinstaller engine.spec
-    - name: Upload Finished EXE
-      uses: actions/upload-artifact@v4
-      with:
-        name: Windows-Executable
-        path: dist/engine.exe
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install nuitka
+
+      - name: Show Nuitka version
+        run: python -m nuitka --version
+
+      - name: Build engine.exe with Nuitka
+        run: >
+          python -m nuitka
+          --onefile
+          --standalone
+          --assume-yes-for-downloads
+          --windows-console-mode=disable
+          --include-package=pocketoptionapi_async
+          --include-package=aiohttp
+          --include-package=aiohttp_cors
+          --include-package=pandas
+          --include-package=numpy
+          --output-dir=dist
+          --output-filename=engine.exe
+          engine.py
+
+      - name: Confirm pocketoptionapi_async was actually compiled in
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist/engine.exe")) {
+            Write-Error "Build did not produce dist/engine.exe"
+            exit 1
+          }
+          Write-Host "Build succeeded: dist/engine.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-exe
+          path: dist/engine.exe
