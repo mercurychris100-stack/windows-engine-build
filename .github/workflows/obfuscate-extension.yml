@@ -1,0 +1,55 @@
+name: Obfuscate Browser Extension
+
+on:
+  workflow_dispatch: {}   # only runs when YOU click "Run workflow" in the Actions tab — never automatically
+
+jobs:
+  obfuscate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install javascript-obfuscator (pinned)
+        run: npm install -g javascript-obfuscator@4.1.1
+
+      - name: Show obfuscator version
+        run: javascript-obfuscator --version
+
+      - name: Obfuscate every .js file found in extension/ (moderate settings)
+        run: |
+          mkdir -p extension-dist
+          find extension -name "*.js" | while read -r f; do
+            rel="${f#extension/}"
+            mkdir -p "extension-dist/$(dirname "$rel")"
+            echo "Obfuscating $rel"
+            javascript-obfuscator "$f" \
+              --output "extension-dist/$rel" \
+              --compact true \
+              --control-flow-flattening false \
+              --dead-code-injection false \
+              --self-defending false \
+              --debug-protection false \
+              --disable-console-output false \
+              --string-array true \
+              --string-array-encoding base64 \
+              --string-array-threshold 0.75 \
+              --rotate-string-array true \
+              --identifier-names-generator hexadecimal
+          done
+
+      - name: Sanity-check syntax of every obfuscated file
+        run: |
+          find extension-dist -name "*.js" -exec node --check {} \;
+
+      - name: Copy over any non-JS extension files unchanged (manifest.json, popup.html, icons, css, etc.)
+        run: |
+          rsync -a --exclude='*.js' extension/ extension-dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: obfuscated-extension
+          path: extension-dist/
