@@ -36,21 +36,35 @@ with open("bot_error.txt", "w", encoding="utf-8") as f: f.write("")
 # ==============================================================================
 # 3. BUNDLE-SAFE PATHS & CONDITIONAL TERMINAL SWITCH
 # ==============================================================================
-is_exe = getattr(sys, 'frozen', False)
+# Detects a packaged build either way: PyInstaller sets sys.frozen; Nuitka
+# instead drops a "__compiled__" name into this module's own globals. Checked
+# together so switching build tools later can't silently slip back into
+# "dev mode" inside the shipped .exe (see base_path / stdout notes below).
+is_pyinstaller = getattr(sys, 'frozen', False)
+is_exe = is_pyinstaller or '__compiled__' in globals()
+
+if is_pyinstaller:
+    # PyInstaller only: pocketoptionapi_async is shipped as loose files
+    # extracted to a temp folder at sys._MEIPASS, so it has to be added to
+    # sys.path by hand before "import pocketoptionapi_async" will work.
+    base_path = os.path.join(sys._MEIPASS, "pocketoptionapi_async")
+elif not is_exe:
+    base_path = os.path.join(os.getcwd(), "pocketoptionapi_async")
+else:
+    # Nuitka: pocketoptionapi_async is compiled straight into this binary
+    # (via --include-package), not shipped as loose files — nothing to point
+    # sys.path at, and nothing to do here.
+    base_path = None
 
 if is_exe:
-    base_path = os.path.join(sys._MEIPASS, "pocketoptionapi_async")
-    
     # EXE MODE: Safely sink raw/unhandled terminal text into a UTF-8 compliant void
     # This prevents the background 'charmap' codec crash entirely when libraries bypass logging.
     sys.stdout = open(os.devnull, 'w', encoding='utf-8', errors='replace')
     sys.stderr = open(os.devnull, 'w', encoding='utf-8', errors='replace')
-else:
-    base_path = os.path.join(os.getcwd(), "pocketoptionapi_async")
 
-    # TERMINAL MODE: Standard stdout/stderr are preserved so you see direct data!
+# TERMINAL MODE (dev, not packaged): standard stdout/stderr are left alone so you see direct data.
 
-if base_path not in sys.path:
+if base_path and base_path not in sys.path:
     sys.path.append(base_path)
 
 from pocketoptionapi_async import AsyncPocketOptionClient, OrderDirection
@@ -68,42 +82,43 @@ root_logger.setLevel(logging.INFO)
 while root_logger.handlers:
     root_logger.removeHandler(root_logger.handlers)
 
-if is_exe:
-    # --- PRODUCTION EXE LOGGING SHIELD ---
-    # A. Setup the Main Detailed Log Handler
-    stdout_handler = logging.FileHandler("bot_log.txt", encoding="utf-8", delay=False)
-    stdout_handler.setFormatter(log_formatter)
-    stdout_handler.setLevel(logging.INFO)
-    root_logger.addHandler(stdout_handler)
+# bot_error.txt ALWAYS gets every WARNING and above, from anywhere in the
+# code, in both modes — unchanged from before, and not restricted to the
+# 9 plain lines below (an error is still an error).
+stderr_handler = logging.FileHandler("bot_error.txt", encoding="utf-8", delay=False)
+stderr_handler.setFormatter(log_formatter)
+stderr_handler.setLevel(logging.WARNING)
+root_logger.addHandler(stderr_handler)
 
-    # B. Setup the Tidy Error File (Stays 0 bytes until a real code failure occurs)
-    stderr_handler = logging.FileHandler("bot_error.txt", encoding="utf-8", delay=False)
-    stderr_handler.setFormatter(log_formatter)
-    stderr_handler.setLevel(logging.WARNING)  
-    root_logger.addHandler(stderr_handler)
-else:
+if not is_exe:
     # --- LIVE DEVELOPMENT TERMINAL MODE ---
-    # Stream safely to console using an explicit UTF-8 wrapper to prevent charmap crashes
+    # Full detail still streams to the console for development/testing —
+    # this is NOT what ends up in bot_log.txt any more (see below).
     safe_stdout = io.TextIOWrapper(sys.__stdout__.buffer, encoding='utf-8', errors='replace')
-    console_handler = logging.StreamHandler(safe_stdout)  
+    console_handler = logging.StreamHandler(safe_stdout)
     console_handler.setFormatter(log_formatter)
     console_handler.setLevel(logging.INFO)
     root_logger.addHandler(console_handler)
 
-    # Also write to bot_log.txt/bot_error.txt in terminal mode -- previously
-    # only the exe build wrote to file, so this file stayed empty when run
-    # via `python engine.py` even though the bot was clearly logging (to
-    # the console). Both modes now get console output AND the same files,
-    # so bot_log.txt can be pasted directly instead of copying from terminal.
-    file_handler = logging.FileHandler("bot_log.txt", encoding="utf-8", delay=False)
-    file_handler.setFormatter(log_formatter)
-    file_handler.setLevel(logging.INFO)
-    root_logger.addHandler(file_handler)
-
-    err_file_handler = logging.FileHandler("bot_error.txt", encoding="utf-8", delay=False)
-    err_file_handler.setFormatter(log_formatter)
-    err_file_handler.setLevel(logging.WARNING)
-    root_logger.addHandler(err_file_handler)
+# ------------------------------------------------------------------------
+# bot_log.txt: a SEPARATE, narrow logger — not the root logger. Only the
+# handful of plain status lines below are ever written here (connection
+# up/down, active/paused, trade outcome, stop reasons). It does not use
+# propagate=True, so the hundreds of other logging.info(...)/warning(...)
+# calls throughout this file never land in this file, only in the console
+# (dev mode) and, for warnings/errors, in bot_error.txt.
+# ------------------------------------------------------------------------
+status_formatter = logging.Formatter('%(asctime)s | %(message)s', datefmt='%Y-%m-%d %H:%M:%S')
+status_log = logging.getLogger("bot_status")
+status_log.setLevel(logging.INFO)
+status_log.propagate = False
+status_file_handler = logging.FileHandler("bot_log.txt", encoding="utf-8", delay=False)
+status_file_handler.setFormatter(status_formatter)
+status_log.addHandler(status_file_handler)
+if not is_exe:
+    status_console_handler = logging.StreamHandler(safe_stdout)
+    status_console_handler.setFormatter(status_formatter)
+    status_log.addHandler(status_console_handler)
 
 # C. MUTE BACKGROUND NETWORK SPAM
 logging.getLogger("aiohttp").setLevel(logging.CRITICAL)
@@ -132,8 +147,10 @@ state = {
     "base_amount": 1.0, 
     "current_stake": 1.0, 
     "current_step": 0, 
-    "duration": 5,                 # Trade expiry — always matches chart_tf, since the
-                                    # spec calls for the same expiry as the active timeframe
+    "order_error": None,           # last order refusal reported by PocketOption (see on_order_refusal)
+    "refusals_in_row": 0,
+    "duration": 5,                 # Trade expiry in seconds, from the EXP (S) box. Independent of
+                                    # chart_tf (the bar size); defaults to chart_tf if the box is empty
     "chart_tf": 5,                 # The ONE active timeframe, set from the UI — any
                                     # positive number of seconds is accepted, no
                                     # restriction to a fixed list. Only this one is watched;
@@ -161,6 +178,15 @@ state = {
                                    # this engine already evaluated, so a closed
                                    # bar is only ever checked once, not
                                    # re-checked on every loop tick
+    "recent_trades": deque(maxlen=20),  # Signatures of the last trades placed — used to tell
+                                         # an in-flight trade apart from identical earlier ones
+                                         # when its result is looked up on the page
+    "pending_trade": None,        # The one trade currently awaiting a result (mirrors pending_trade.json)
+    "reconcile_request": None,    # Handed to the content script via STATUS: "find this trade's result"
+    "reconcile_result": None,     # Filled in by the content script's RECONCILE_RESULT action
+    "connect_lock": None,         # Shared by SYNC and the reconnect monitor (created lazily)
+    "reconciling": False,         # True while a restart-recovery lookup is in progress
+    "recover_snapshot": None,     # Step/profit/streak restored from pending_trade.json
     "last_clock_skip_log": 0,     # Track timestamp signatures for clock protection
     "consecutive_losses": 0,      # Live count of consecutive confirmed losses (reset on win)
     "last_trade_time": 0,         # Shared cooldown timer — set by both the automated
@@ -251,75 +277,490 @@ def detect_demo_from_ssid(raw_ssid: str) -> bool:
     return True  # Safe default when the field is missing/unparseable
 
 
+# ==============================================================================
+# 3-DAY TRIAL
+# ------------------------------------------------------------------------------
+# Measured on PocketOption's OWN server clock, taken straight from live tick
+# data — never the PC's clock. Turning the computer's clock back changes
+# nothing here, because the PC's clock is never read or trusted at all.
+#
+# The first server time ever seen is written to trial.dat ONCE, together with
+# a signature. Every time after that, the engine only ever READS that file
+# and compares it to the current server time — nothing here "counts seconds"
+# while the bot is closed; it simply re-checks the gap between two numbers
+# each time it runs. Hand-editing trial.dat breaks the signature, which is
+# treated as an already-expired trial, not a free reset.
+# ==============================================================================
+TRIAL_HOURS = 72
+TRIAL_PATH = "trial.dat"
+TRIAL_SECRET = "zz-sniper-trial-2026"  # baked into this file, which PyArmor obfuscates before shipping
+
+
+def _trial_sig(ts_str: str) -> str:
+    import hashlib
+    return hashlib.sha256(f"{TRIAL_SECRET}:{ts_str}".encode("utf-8")).hexdigest()
+
+
+def _load_trial_start():
+    """Returns the saved server-time the trial started at, 'TAMPERED' if the
+    file exists but its signature doesn't match, or None if there's no file
+    yet (first run ever)."""
+    try:
+        if os.path.exists(TRIAL_PATH):
+            raw = open(TRIAL_PATH, "r", encoding="utf-8").read().strip()
+            ts_str, sig = raw.split("|", 1)
+            if sig == _trial_sig(ts_str):
+                return float(ts_str)
+            return "TAMPERED"
+    except Exception as e:
+        logging.debug(f"_load_trial_start failed: {e}")
+        return "TAMPERED"  # an unreadable/corrupt file is treated the same as tampering, not a free reset
+    return None
+
+
+def _save_trial_start(server_time: float):
+    try:
+        ts_str = repr(float(server_time))
+        with open(TRIAL_PATH, "w", encoding="utf-8") as f:
+            f.write(f"{ts_str}|{_trial_sig(ts_str)}")
+    except Exception as e:
+        logging.debug(f"_save_trial_start failed: {e}")
+
+
+def check_trial_expired(server_time: float) -> bool:
+    """Call with PocketOption's current server time (from a live tick), not
+    the PC clock. First call ever: records that moment as the trial start and
+    returns False. Every call after that: returns True once more than
+    TRIAL_HOURS have passed on PocketOption's own clock since that start."""
+    start = _load_trial_start()
+    if start == "TAMPERED":
+        return True
+    if start is None:
+        _save_trial_start(server_time)
+        return False
+    return (server_time - start) > (TRIAL_HOURS * 3600)
+
+
+# ==============================================================================
+# PENDING-TRADE RECOVERY
+# ------------------------------------------------------------------------------
+# If the bot loses track of a trade's result (laptop blackout, sleep, crash,
+# long disconnect), the broker has still settled it and PocketOption's own
+# "Closed" trades list shows the outcome. The engine records every placed trade
+# in pending_trade.json, and when a result goes missing it asks the content
+# script to read that trade's result off the page, then applies it exactly as a
+# live result would be applied. If the page can't give a clear answer, the old
+# behaviour is kept: the bot stays on the same step and never guesses.
+# ==============================================================================
+PENDING_TRADE_PATH = "pending_trade.json"
+PENDING_MAX_AGE_SEC = 3 * 3600   # A leftover trade older than this is discarded, not recovered
+RECONCILE_WAIT_SEC = 180         # Total time to keep asking the page (a blackout can outlast one quick try:
+                                 # the page itself may still be offline or catching up)
+RECONCILE_TRY_SEC = 10           # Time allowed for the page to answer each individual ask
+RECONCILE_RETRY_GAP_SEC = 5      # Pause between asks
+
+
+def save_pending_trade(info: dict):
+    try:
+        tmp = PENDING_TRADE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(info, f)
+        os.replace(tmp, PENDING_TRADE_PATH)
+    except Exception as e:
+        logging.debug(f"save_pending_trade failed: {e}")
+
+
+def load_pending_trade():
+    try:
+        if os.path.exists(PENDING_TRADE_PATH):
+            with open(PENDING_TRADE_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception as e:
+        logging.debug(f"load_pending_trade failed: {e}")
+    return None
+
+
+def clear_pending_trade(trade_id=None):
+    """Remove the pending-trade record. With a trade_id, only if it's that trade's."""
+    try:
+        if trade_id is not None:
+            cur = load_pending_trade()
+            if cur and str(cur.get("trade_id")) != str(trade_id):
+                return
+        if os.path.exists(PENDING_TRADE_PATH):
+            os.remove(PENDING_TRADE_PATH)
+    except Exception as e:
+        logging.debug(f"clear_pending_trade failed: {e}")
+    cur_mem = state.get("pending_trade")
+    if cur_mem and (trade_id is None or str(cur_mem.get("trade_id")) == str(trade_id)):
+        state["pending_trade"] = None
+
+
+async def request_page_result(pend, wait=RECONCILE_WAIT_SEC):
+    """Ask the content script to read this trade's result off the page's
+    Closed-trades list. Returns its answer dict, or None if it never answers
+    (page closed, extension not polling, etc)."""
+    # The trade has to have actually settled before the page can show it.
+    settle_at = float(pend.get("placed_at", 0)) + float(pend.get("duration", 5)) + 3
+    delay = settle_at - time.time()
+    if delay > 0:
+        await asyncio.sleep(min(delay, 60))
+
+    logging.info(
+        f"🔍 CHECKING PAGE for result of trade {pend.get('trade_id')}: "
+        f"{str(pend.get('direction')).upper()} {pend.get('asset')} ${float(pend.get('stake', 0)):.2f}"
+    )
+    res = None
+    overall_deadline = time.time() + wait
+    attempt = 0
+    while time.time() < overall_deadline:
+        attempt += 1
+        req_id = f"{int(time.time() * 1000) % 10**8}-{attempt}"
+        state["reconcile_result"] = None
+        state["reconcile_request"] = {
+            "request_id": req_id,
+            "asset": pend.get("asset"),
+            "direction": pend.get("direction"),
+            "stake": float(pend.get("stake", 0)),
+            "placed_at": float(pend.get("placed_at", 0)),
+            "duration": int(pend.get("duration", 5)),
+            "known_before": int(pend.get("known_before", 0)),
+        }
+        res = None
+        try:
+            try_deadline = min(time.time() + RECONCILE_TRY_SEC, overall_deadline)
+            while time.time() < try_deadline:
+                r = state.get("reconcile_result")
+                if r and r.get("request_id") == req_id:
+                    res = r
+                    break
+                await asyncio.sleep(0.5)
+        finally:
+            cur_req = state.get("reconcile_request")
+            if cur_req and cur_req.get("request_id") == req_id:
+                state["reconcile_request"] = None
+
+        if res and res.get("outcome") in ("WIN", "LOSS", "DRAW"):
+            return res
+        # No answer / not on the page yet (e.g. the page is still offline or
+        # catching up after the same outage) — wait a moment and ask again.
+        if time.time() + RECONCILE_RETRY_GAP_SEC < overall_deadline:
+            await asyncio.sleep(RECONCILE_RETRY_GAP_SEC)
+        else:
+            break
+
+    if res is None:
+        logging.warning("🔍 PAGE CHECK: no answer from the page (is the PocketOption tab open with the extension running?)")
+    else:
+        logging.warning(f"🔍 PAGE CHECK: no clear match for that trade after {attempt} tries ({res.get('outcome')}, {res.get('matches')} candidate rows)")
+    return res
+
+
+def apply_recovered_result(pend, res, source="page"):
+    """Apply a result that was recovered after the fact, with the same effect a
+    live result has on step, streak, profit and the next-step balance check."""
+    trade_id = pend.get("trade_id")
+    done = state.setdefault("applied_trade_ids", set())
+    if trade_id in done:
+        return
+    done.add(trade_id)
+
+    stake = float(pend.get("stake", 0))
+    meta = dict(pend.get("meta") or {})
+    asset_name = pend.get("asset", "")
+    outcome = res.get("outcome")
+    tag = f"(recovered from {source})"
+
+    def _stat(key):
+        if asset_name:
+            st = state.setdefault("asset_stats", {}).setdefault(asset_name, {"wins": 0, "losses": 0, "draws": 0})
+            st[key] = st.get(key, 0) + 1
+
+    if outcome == "DRAW":
+        logging.info(f"🔄 CONTRACT RESOLVED [DRAW] | ID: {trade_id} {tag}")
+        status_log.info("Trade draw")
+        _stat("draws")
+        state["daily_profit"] += stake  # stake was deducted at placement; a draw returns it
+        log_trade_csv({**meta, "timestamp": time.time(), "stake": stake,
+                       "trade_id": trade_id, "outcome": "DRAW", "net_profit": 0})
+    elif outcome == "WIN":
+        returned = float(res.get("returned") or 0)
+        if returned <= stake:
+            returned = stake + float(res.get("net") or 0)
+        net = returned - stake
+        state["last_raw_payout"] = returned
+        state["daily_profit"] += returned
+        logging.info(f"💰 CONTRACT RESOLVED [WIN] | ID: {trade_id} | Net: +${net:.2f} {tag}")
+        status_log.info("Trade won")
+        _stat("wins")
+        log_trade_csv({**meta, "timestamp": time.time(), "stake": stake,
+                       "trade_id": trade_id, "outcome": "WIN", "net_profit": net})
+        state["current_step"] = 0
+        state["consecutive_losses"] = 0
+    else:  # LOSS
+        state["current_step"] += 1
+        state["consecutive_losses"] = state.get("consecutive_losses", 0) + 1
+        logging.info(
+            f"📉 CONTRACT RESOLVED [LOSS] | ID: {trade_id} | Net: -${stake:.2f} | "
+            f"Now on Step {state['current_step']} | Streak: {state['consecutive_losses']} {tag}"
+        )
+        status_log.info("Trade lost")
+        _stat("losses")
+        log_trade_csv({**meta, "timestamp": time.time(), "stake": stake,
+                       "trade_id": trade_id, "outcome": "LOSS", "net_profit": -stake})
+
+        # Same next-step checks as a live loss.
+        virtual_balance = state.get("funds_to_risk", 0) + state.get("daily_profit", 0)
+        current_step = state["current_step"]
+        if current_step >= len(state["multipliers"]):
+            alert_msg = f"🛑 MAX LEVELS REACHED: Lost on Step {current_step}. Bot stopped. Balance remaining: ${virtual_balance:.2f}"
+            state["alerts"].append(alert_msg)
+            state["is_running"] = False
+            logging.warning(alert_msg)
+            status_log.info("Stopped: ran out of funds for next stake")
+        else:
+            next_stake = round(float(state["base_amount"]), 2)
+            for i in range(current_step):
+                try:
+                    mult = float(state["multipliers"][i]) if i < len(state["multipliers"]) else 1.0
+                    if mult <= 0: break
+                    next_stake = round(next_stake * mult, 2)
+                except Exception:
+                    pass
+            if next_stake > virtual_balance:
+                alert_msg = (
+                    f"🚨 INSUFFICIENT BALANCE: "
+                    f"Lost on Step {current_step} (Stake was ${stake:.2f}). "
+                    f"Next Step {current_step + 1} requires ${next_stake:.2f} "
+                    f"but only ${virtual_balance:.2f} remaining. Bot stopped."
+                )
+                state["alerts"].append(alert_msg)
+                state["is_running"] = False
+                logging.warning(alert_msg)
+                status_log.info("Stopped: ran out of funds for next stake")
+
+
+async def run_startup_recovery(pend):
+    """After a restart: the previous run died with a trade in flight. The ladder
+    position was already restored in the SYNC handler; here we look the trade's
+    result up on the page and apply it. The strategy loop is held (is_trading)
+    until this finishes so nothing fires on a half-recovered state."""
+    try:
+        for _ in range(60):  # wait up to 30s for the session to come up
+            c = state.get("client")
+            if c and getattr(c, "is_connected", False):
+                break
+            await asyncio.sleep(0.5)
+        logging.warning(
+            f"♻️ RECOVERY: previous run ended with trade {pend.get('trade_id')} unresolved "
+            f"({str(pend.get('direction')).upper()} {pend.get('asset')} ${float(pend.get('stake', 0)):.2f}, "
+            f"Level {int(pend.get('step', 0)) + 1}). Looking for its result on the page..."
+        )
+        res = await request_page_result(pend)
+        if res and res.get("outcome") in ("WIN", "LOSS", "DRAW"):
+            apply_recovered_result(pend, res, source="page")
+        else:
+            logging.warning(
+                f"♻️ RECOVERY: result could not be confirmed. Staying on Step {state.get('current_step', 0)} "
+                f"(same step repeats, nothing guessed)."
+            )
+        clear_pending_trade(pend.get("trade_id"))
+    except Exception as e:
+        logging.error(f"❌ Startup recovery error: {e}")
+    finally:
+        state["reconciling"] = False
+        state["recover_snapshot"] = None
+        state["is_trading"] = False
+
+
+# ==============================================================================
+# CONNECTION MANAGEMENT
+# ------------------------------------------------------------------------------
+# Why this exists: the PocketOption library starts a new background "reconnection
+# monitor" and ping task every time it (re)connects, and never cancels the old
+# ones. After a few drops or SYNCs there are several monitors alive. When the
+# connection dies they ALL wake up and reconnect at once on the same socket
+# ("cannot call recv while another coroutine is already waiting"), knock each
+# other off, and the bot never recovers until the process is killed. SYNC made it
+# worse: it only cancelled the newest monitor of the old client, so the rest kept
+# reconnecting the abandoned client with the same session.
+#
+# So: every client is created with the library's own auto-reconnect OFF, and this
+# engine is the ONLY thing that reconnects — one at a time, behind a lock, always
+# on a brand-new client object, with the old one fully torn down first. This is
+# exactly what killing and restarting the bot did by hand, minus the restart.
+# ==============================================================================
+CONNECTION_CHECK_SEC = 20          # How often the monitor looks at the connection
+TEARDOWN_TIMEOUT_SEC = 10          # Max time to wait for an old client to disconnect
+CONNECT_TIMEOUT_SEC = 45           # Max time for one connection attempt
+CONNECT_ATTEMPTS = 3               # Fresh-client attempts per rebuild / SYNC
+
+
+def get_connect_lock():
+    """One lock shared by the monitor and SYNC, so only one connection is ever
+    being built or torn down at a time. Created lazily so it binds to the
+    running event loop."""
+    lock = state.get("connect_lock")
+    if lock is None:
+        lock = asyncio.Lock()
+        state["connect_lock"] = lock
+    return lock
+
+
+async def on_order_refusal(data):
+    """PocketOption answers a refused order with  failopenOrder  followed by
+    {'error': 'IncorrectExpTime', 'amount': 2, 'asset': 'AUDCAD'}. The library
+    ignores that message and, after 30 s, pretends the order is active. Record
+    it so place_new_order can react at once."""
+    try:
+        if (isinstance(data, dict) and "error" in data and "asset" in data
+                and "amount" in data and "requestId" not in data):
+            state["order_error"] = {"time": time.time(), "error": str(data.get("error")),
+                                    "asset": str(data.get("asset")), "amount": data.get("amount")}
+    except Exception as e:
+        logging.debug(f"on_order_refusal failed: {e}")
+
+
+def make_client():
+    """A fresh client with the library's own reconnect machinery switched off —
+    this engine handles reconnection itself (see above)."""
+    client = AsyncPocketOptionClient(
+        state["ssid"], is_demo=state.get("is_demo", True), auto_reconnect=False
+    )
+    try:
+        client._websocket.add_event_handler("json_data", on_order_refusal)
+    except Exception as e:
+        logging.warning(f"Could not hook order-refusal messages: {e}")
+    return client
+
+
+def cancel_client_tasks(client):
+    """Cancel every background task still running on behalf of this client
+    (the library only ever cancels the newest one). Returns how many."""
+    cancelled = 0
+    try:
+        for t in asyncio.all_tasks():
+            coro = t.get_coro()
+            frame = getattr(coro, "cr_frame", None)
+            if (frame is not None
+                    and frame.f_locals.get("self") is client
+                    and getattr(coro, "__name__", "") in ("_reconnection_monitor", "_ping_loop")):
+                t.cancel()
+                cancelled += 1
+    except Exception as e:
+        logging.debug(f"cancel_client_tasks failed: {e}")
+    return cancelled
+
+
+async def teardown_client(client):
+    """Fully shut an old client down. Never raises, never hangs."""
+    if client is None:
+        return
+    try:
+        n = cancel_client_tasks(client)
+        if n:
+            logging.info(f"🧹 Cancelled {n} leftover background task(s) from the old connection.")
+    except Exception:
+        pass
+    try:
+        await asyncio.wait_for(client.disconnect(), timeout=TEARDOWN_TIMEOUT_SEC)
+    except Exception as e:
+        logging.debug(f"old client disconnect: {e}")
+    try:
+        cancel_client_tasks(client)   # catch anything disconnect() itself started
+    except Exception:
+        pass
+
+
+async def connect_fresh_client():
+    """Try up to CONNECT_ATTEMPTS fresh clients. Returns a connected client, or
+    None. Caller must hold the connect lock."""
+    for attempt in range(1, CONNECT_ATTEMPTS + 1):
+        client = make_client()
+        try:
+            await asyncio.wait_for(client.connect(), timeout=CONNECT_TIMEOUT_SEC)
+        except Exception as e:
+            logging.warning(f"⚠️ Connection attempt {attempt}/{CONNECT_ATTEMPTS} failed: {e}")
+        if getattr(client, "is_connected", False):
+            return client
+        await teardown_client(client)
+        if attempt < CONNECT_ATTEMPTS:
+            await asyncio.sleep(2 * attempt)
+    return None
+
+
+async def resubscribe_active_asset(client):
+    active_asset = state.get("active_asset")
+    chart_tf = state.get("chart_tf", 5)
+    if not (active_asset and state.get("is_running")):
+        return
+    # The server needs a moment after authentication before it will honour a
+    # changeSymbol subscription; sending it immediately gets silently ignored.
+    await asyncio.sleep(3.0)
+    for attempt in range(1, 3):
+        try:
+            await client.subscribe_symbol_stream(active_asset, chart_tf, on_live_tick)
+            logging.info(f"📡 AUTO-RESUBSCRIBED: {active_asset} ({chart_tf}s) after reconnect (attempt {attempt}).")
+            return
+        except Exception as sub_err:
+            logging.error(f"⚠️ Auto-resubscribe attempt {attempt} failed: {sub_err}")
+            if attempt < 2:
+                await asyncio.sleep(2.0)
+
+
+async def rebuild_connection():
+    """Replace the current client with a fresh, connected one."""
+    async with get_connect_lock():
+        old = state.get("client")
+        await teardown_client(old)
+        new = await connect_fresh_client()
+        if new is None:
+            logging.error("❌ Could not re-establish the connection. Will try again shortly.")
+            return False
+        state["client"] = new
+        state["last_stream_time"] = time.time()
+        logging.info("✅ Reconnected successfully.")
+        status_log.info("Connection successful")
+    await resubscribe_active_asset(new)
+    return True
+
+
 async def connection_monitor():
     """Background task to ensure the API stays connected while running."""
-    consecutive_dead_ticks = 0
-    
+    consecutive_dead_ticks = 0   # connected, but the data stream has gone quiet
+    consecutive_down_ticks = 0   # not connected at all
+
     while True:
         try:
-            if state.get("is_running") and state.get("client"):
-                client = state["client"]
-                
-                # --- INJECTED CONCURRENCY SHIELD ---
-                # Check if the library itself is already running its own automatic reconnect loop
-                # This explicitly avoids knocking down a newly processing connection socket thread!
-                is_reconnecting = getattr(client, '_reconnect_task', None) is not None
-                if is_reconnecting:
-                    consecutive_dead_ticks = 0
-                    await asyncio.sleep(20)
-                    continue
-                # -----------------------------------
+            if state.get("is_running") and state.get("ssid") and not get_connect_lock().locked():
+                client = state.get("client")   # may be None if the very first SYNC never managed to connect
+                is_up = bool(client and client.is_connected)
 
-                # --- FIXED: Track stream time instead of market payout state ---
-                # Check how many seconds have passed since the stream last updated us
+                # Stalled = connected but no data for 40s
                 last_update = state.get("last_stream_time", time.time())
-                stream_stalled = (time.time() - last_update) > 40  # Stalled if quiet for 40s
-                
-                if client.is_connected and stream_stalled:
+                stream_stalled = (time.time() - last_update) > 40
+                if is_up and stream_stalled:
                     consecutive_dead_ticks += 1
                 else:
                     consecutive_dead_ticks = 0
 
-                # Reconnect if library reports disconnected OR stream ticks drop hard
-                if not client.is_connected or consecutive_dead_ticks >= 3:
+                # Down = not connected. One check of grace first, so a quick
+                # socket-level blip can heal itself before we rebuild.
+                if is_up:
+                    consecutive_down_ticks = 0
+                else:
+                    consecutive_down_ticks += 1
+
+                if consecutive_down_ticks >= 2 or consecutive_dead_ticks >= 3:
                     logging.warning("📡 Connection lost or WebSocket stalled. Attempting reconnect...")
-                    consecutive_dead_ticks = 0  
-                    
-                    await client.connect()
-                    # Reset stream timer on fresh connection success
-                    state["last_stream_time"] = time.time()
-                    logging.info("✅ Reconnected successfully.")
-
-                    # Wait for server to complete its own session setup after
-                    # authentication. connect() returns as soon as auth is
-                    # confirmed, but the server needs a moment to finish its
-                    # internal handshake before it can process a changeSymbol
-                    # subscription request. Firing immediately causes the
-                    # changeSymbol to be silently ignored, leaving bar_tracker
-                    # empty and the bot trading blind.
-                    await asyncio.sleep(3.0)
-
-                    # Item 13: Re-subscribe to the active asset stream after
-                    # every reconnect. The library restores the raw connection
-                    # but does NOT re-call subscribe_symbol_stream automatically,
-                    # so bar_tracker stops updating until either a manual Sync
-                    # from the UI or this auto-resubscribe fires.
-                    active_asset = state.get("active_asset")
-                    chart_tf     = state.get("chart_tf", 5)
-                    if active_asset and state.get("is_running"):
-                        for attempt in range(1, 3):  # try up to 2 times
-                            try:
-                                await client.subscribe_symbol_stream(active_asset, chart_tf, on_live_tick)
-                                logging.info(f"📡 AUTO-RESUBSCRIBED: {active_asset} ({chart_tf}s) after reconnect (attempt {attempt}).")
-                                break
-                            except Exception as sub_err:
-                                logging.error(f"⚠️ Auto-resubscribe attempt {attempt} failed: {sub_err}")
-                                if attempt < 2:
-                                    await asyncio.sleep(2.0)  # wait before retry
+                    status_log.info("Connection lost")
+                    consecutive_down_ticks = 0
+                    consecutive_dead_ticks = 0
+                    await rebuild_connection()
         except Exception as e:
             logging.error(f"❌ Connection monitor encountered error: {str(e)}")
-        
-        await asyncio.sleep(20)
+
+        await asyncio.sleep(CONNECTION_CHECK_SEC)
 
 
 async def payout_monitor():
@@ -378,6 +819,7 @@ async def payout_monitor():
                     state["alerts"].append(f"⚠️ LOW PAYOUT: {effective_payout}% (via {source})")
                     if not was_paused:  # Only log the actual transition, not every cycle while already paused
                         logging.warning(f"⏸️ AUTO-PAUSED: {asset} payout {effective_payout}% below {target_threshold}% minimum (source: {source})")
+                        status_log.info("Paused: payout too low")
                 elif effective_payout == 0 and not content_is_fresh:
                     # Only treat this as a hard data-feed-lagging case when we
                     # also have no fresh content-script number to fall back
@@ -387,6 +829,7 @@ async def payout_monitor():
                     state["alerts"].append(f"⚠️ LOW PAYOUT: 0% (Data Feed Lagging for {asset})")
                     if not was_paused:
                         logging.warning(f"⏸️ AUTO-PAUSED: {asset} data feed lagging (no payout data from either source)")
+                        status_log.info("Paused: payout too low")
         except Exception as e:
             logging.error(f"❌ Error in payout calculation loop: {str(e)}")
             
@@ -420,6 +863,16 @@ def on_live_tick(data):
         tick_time = float(data.get("time", time.time()))
         if not asset_name or price <= 0:
             return
+
+        # 3-DAY TRIAL — checked against PocketOption's own clock (tick_time),
+        # never the PC clock. See check_trial_expired() for how.
+        if state.get("is_running") and not state.get("_trial_expired"):
+            if check_trial_expired(tick_time):
+                state["_trial_expired"] = True
+                state["is_running"] = False
+                state["alerts"].append("🔒 TRIAL EXPIRED: contact the developer for access.")
+                logging.warning("🔒 TRIAL EXPIRED (checked against PocketOption's own server time)")
+                status_log.info("Trial expired — bot stopped")
 
         tf = state.get("chart_tf", 5)
         tf_state = state["bar_tracker"].setdefault(asset_name, {"tf": tf, "current": None, "closed": deque(maxlen=3)})
@@ -520,6 +973,28 @@ def log_trade_csv(row: dict):
         logging.debug(f"log_trade_csv failed: {e}")
 
 
+def ensure_asset_accepted(asset):
+    """The library refuses to trade any asset missing from its built-in list
+    (constants.ASSETS) with "Invalid asset: X", even when PocketOption itself
+    offers it (the list lags behind the broker, e.g. real-market AUDCAD). The
+    order message only carries the asset NAME, so the list is just a gate.
+    If the server is currently listing the asset (it sends a payout for every
+    asset it offers), add it to the list for this session. Returns True if the
+    asset is now accepted."""
+    try:
+        if asset in ASSETS:
+            return True
+        payouts = getattr(state.get("client"), "payouts", None) or {}
+        if asset in payouts:
+            used = [v for v in ASSETS.values() if isinstance(v, int)]
+            ASSETS[asset] = (max(used) + 1) if used else 1
+            logging.info(f"➕ '{asset}' is not in the library's built-in asset list, but PocketOption lists it. Added it for this session.")
+            return True
+    except Exception as e:
+        logging.debug(f"ensure_asset_accepted failed: {e}")
+    return False
+
+
 async def place_new_order(asset, stake, direction, meta=None):
     """An unblocked, production-grade execution hand.
 
@@ -565,10 +1040,47 @@ async def place_new_order(asset, stake, direction, meta=None):
             )
             state["is_running"] = False
             state["is_trading"] = False  # Safe unlock
+            status_log.info("Stopped: ran out of funds for next stake")
             return "INSUFFICIENT_FUNDS"
 
         # 3. Fire the order instantly
-        order = await state["client"].place_order(target_asset, stake, api_dir, state["duration"])
+        ensure_asset_accepted(target_asset)
+        sent_at = time.time()
+        state["order_error"] = None
+        order_task = asyncio.ensure_future(
+            state["client"].place_order(target_asset, stake, api_dir, state["duration"]))
+        refusal = None
+        try:
+            while not order_task.done():
+                err = state.get("order_error")
+                if err and err["time"] >= sent_at and err["asset"] == target_asset:
+                    refusal = err
+                    break
+                await asyncio.sleep(0.05)
+        finally:
+            if not order_task.done():
+                order_task.cancel()
+                try:
+                    await order_task
+                except BaseException:
+                    pass
+
+        if refusal:
+            code = refusal["error"]
+            hint = {"IncorrectExpTime": f"{target_asset} does not offer a {state.get('duration')}s expiry. "
+                                        "Change EXP (S) to an expiry this asset allows."}.get(code, "")
+            state["refusals_in_row"] = state.get("refusals_in_row", 0) + 1
+            logging.error(f"🚫 ORDER REFUSED BY POCKETOPTION: {code} | {target_asset} | ${stake:.2f}. {hint} "
+                          f"(no trade was placed; ladder unchanged; refusal {state['refusals_in_row']} in a row)")
+            state["is_trading"] = False
+            if state["refusals_in_row"] >= 3:
+                msg = f"🛑 STOPPED: PocketOption refused 3 orders in a row ({code}). {hint}"
+                logging.error(msg)
+                state["alerts"].append(msg)
+                state["is_running"] = False
+            return "REFUSED"
+
+        order = order_task.result()
         
         if not order:
             logging.error(f"❌ ORDER REFUSED: {target_asset}")
@@ -586,6 +1098,42 @@ async def place_new_order(asset, stake, direction, meta=None):
             return "ID_MISSING"
             
         logging.info(f"✅ ORDER PLACED: ID {trade_id}. Tracking initialized in background...")
+        state["refusals_in_row"] = 0
+
+        # Record this trade on disk so its result can still be recovered if the
+        # bot loses track of it (blackout, sleep, crash, long disconnect).
+        try:
+            placed_at = time.time()
+            dur = int(state.get("duration", 5))
+            # Earlier identical trades whose row on the page would sit in the same
+            # minute(s) as this one — the page shows time to the minute only, and
+            # we don't know whether it shows open or close time, so either counts.
+            # (Over-counting is the safe direction: it can only make the later
+            # lookup decline to answer, never answer wrongly.)
+            mins = set(range(int((placed_at - 2) // 60), int((placed_at + dur + 2) // 60) + 1))
+            known_before = sum(
+                1 for t in state["recent_trades"]
+                if t["asset"] == target_asset and t["direction"] == api_dir
+                and abs(t["stake"] - stake) < 0.005
+                and (int(t["placed_at"] // 60) in mins
+                     or int((t["placed_at"] + t["duration"]) // 60) in mins)
+            )
+            state["recent_trades"].append({"asset": target_asset, "direction": api_dir,
+                                           "stake": float(stake), "placed_at": placed_at,
+                                           "duration": dur})
+            pending = {
+                "trade_id": str(trade_id), "asset": target_asset, "direction": api_dir,
+                "stake": float(stake), "placed_at": placed_at, "duration": dur,
+                "step": int((meta or {}).get("step", state.get("current_step", 0))),
+                "daily_profit": float(state.get("daily_profit", 0.0)),
+                "consecutive_losses": int(state.get("consecutive_losses", 0)),
+                "known_before": known_before,
+                "meta": meta or {},
+            }
+            state["pending_trade"] = pending
+            save_pending_trade(pending)
+        except Exception as pend_err:
+            logging.debug(f"pending-trade record failed: {pend_err}")
 
         # 4. CRITICAL: Spin up a non-blocking tracking worker task
         # This keeps the current execution task active for less than 500ms total!
@@ -606,6 +1154,9 @@ async def background_order_watchdog(trade_id, stake, meta=None):
     max_wait = state.get("duration", 60) + 15
     start_time = asyncio.get_event_loop().time()
     last_outcome = None
+    resolved = False   # Only True once a result has genuinely been applied —
+                       # lets the finally block clear pending_trade.json without
+                       # wiping it on a shutdown that cancels this task mid-trade
 
     # Defined BEFORE the try block, not inside it. Previously these were
     # only set partway through the try block (after the timeout check),
@@ -618,10 +1169,26 @@ async def background_order_watchdog(trade_id, stake, meta=None):
     meta = meta or {}
     asset_name = meta.get("asset", state.get("active_asset", ""))
 
+    # This trade's own record, captured NOW. place_new_order() saved it just
+    # before starting this watchdog. Re-reading the shared slot later is unsafe:
+    # if anything else gets recorded in the meantime, the slot no longer holds
+    # this trade (that is exactly how the page lookup got skipped in the test).
+    my_pend = state.get("pending_trade")
+    if not (my_pend and str(my_pend.get("trade_id")) == str(trade_id)):
+        my_pend = None
+
     try:
         # Polling runs concurrently within this isolated background task wrapper
         while (asyncio.get_event_loop().time() - start_time) < max_wait:
-            res = await state["client"].check_win(trade_id)
+            # The library's check_win() blocks for up to 300 seconds on its own
+            # (it only gives up after 5 minutes), which used to keep this loop
+            # stuck far past max_wait and delay every fallback by minutes.
+            # Cap each call to the time this trade actually has left.
+            remaining = max_wait - (asyncio.get_event_loop().time() - start_time)
+            try:
+                res = await asyncio.wait_for(state["client"].check_win(trade_id), timeout=max(remaining, 1.0))
+            except asyncio.TimeoutError:
+                break
             if res and any(s in str(res.get('status','')).lower() for s in ["win", "loss", "lose", "draw", "equal", "closed"]):
                 last_outcome = res
                 break
@@ -644,6 +1211,7 @@ async def background_order_watchdog(trade_id, stake, meta=None):
 
         if is_actually_tie:
             logging.info(f"🔄 CONTRACT RESOLVED [DRAW] | ID: {trade_id}")
+            status_log.info("Trade draw")
             _update_asset_stats("draws")
             # Stake was deducted when trade fired — add it back on a draw
             # since neither side won and the full stake should be returned.
@@ -658,6 +1226,7 @@ async def background_order_watchdog(trade_id, stake, meta=None):
             state["daily_profit"] += state["last_raw_payout"]
             net = state["last_raw_payout"] - stake
             logging.info(f"💰 CONTRACT RESOLVED [WIN] | ID: {trade_id} | Net: +${net:.2f}")
+            status_log.info("Trade won")
             _update_asset_stats("wins")
             log_trade_csv({**meta, "timestamp": time.time(), "stake": stake,
                            "trade_id": trade_id, "outcome": "WIN", "net_profit": net})
@@ -669,6 +1238,7 @@ async def background_order_watchdog(trade_id, stake, meta=None):
             state["current_step"] += 1
             state["consecutive_losses"] = state.get("consecutive_losses", 0) + 1
             logging.info(f"📉 CONTRACT RESOLVED [LOSS] | ID: {trade_id} | Net: -${stake:.2f} | Now on Step {state['current_step']} | Streak: {state['consecutive_losses']}")
+            status_log.info("Trade lost")
             _update_asset_stats("losses")
             log_trade_csv({**meta, "timestamp": time.time(), "stake": stake,
                            "trade_id": trade_id, "outcome": "LOSS", "net_profit": -stake})
@@ -683,6 +1253,7 @@ async def background_order_watchdog(trade_id, stake, meta=None):
                 state["alerts"].append(alert_msg)
                 state["is_running"] = False
                 logging.warning(alert_msg)
+                status_log.info("Stopped: ran out of funds for next stake")
             else:
                 # Calculate cumulative stake for next step
                 next_stake = round(float(state["base_amount"]), 2)
@@ -703,9 +1274,28 @@ async def background_order_watchdog(trade_id, stake, meta=None):
                     state["alerts"].append(alert_msg)
                     state["is_running"] = False
                     logging.warning(alert_msg)
+                    status_log.info("Stopped: ran out of funds for next stake")
+        resolved = True
 
     except Exception as err:
-        logging.error(f"🚨 WATCHDOG ENCOUNTERED ERROR: {err}. Deploying account balance fallback updates...")
+        logging.error(f"🚨 WATCHDOG ENCOUNTERED ERROR: {err}. Looking for the result on the page before falling back to the balance check...")
+
+        # FIRST CHOICE: read the trade's real result off PocketOption's own
+        # Closed list. Only if the page gives one clear answer is it used;
+        # otherwise we drop through to the balance comparison exactly as before.
+        try:
+            if my_pend:
+                page_res = await request_page_result(my_pend)
+                if page_res and page_res.get("outcome") in ("WIN", "LOSS", "DRAW"):
+                    apply_recovered_result(my_pend, page_res, source="page")
+                    resolved = True
+                    return
+            else:
+                logging.warning("⚠️ No saved record for this trade, so the page can't be searched for it.")
+        except Exception as page_err:
+            logging.error(f"⚠️ Page result lookup failed: {page_err}")
+
+        logging.warning("↩️ Falling back to the account-balance comparison.")
         try:
             # Fallback balance recovery mechanism
             account_data = await asyncio.wait_for(state["client"].get_balance(), timeout=5.0)
@@ -720,6 +1310,7 @@ async def background_order_watchdog(trade_id, stake, meta=None):
             
             if abs(remote_balance - pre_balance) < 0.01:
                 logging.info(f"🔄 FALLBACK DETECTED: [DRAW] for ID {trade_id}")
+                status_log.info("Trade draw")
                 if asset_name:
                     state.setdefault("asset_stats", {}).setdefault(asset_name, {"wins":0,"losses":0,"draws":0})["draws"] = \
                         state["asset_stats"][asset_name].get("draws",0) + 1
@@ -727,6 +1318,7 @@ async def background_order_watchdog(trade_id, stake, meta=None):
                 profit_delta = remote_balance - pre_balance
                 state["daily_profit"] += profit_delta
                 logging.info(f"💰 FALLBACK DETECTED: [WIN] for ID {trade_id} | Net: +${profit_delta:.2f}")
+                status_log.info("Trade won")
                 state["current_step"] = 0
                 state["consecutive_losses"] = 0
                 if asset_name:
@@ -737,6 +1329,7 @@ async def background_order_watchdog(trade_id, stake, meta=None):
                 state["current_step"] += 1
                 state["consecutive_losses"] = state.get("consecutive_losses", 0) + 1
                 logging.info(f"📉 FALLBACK DETECTED: [LOSS] for ID {trade_id} | Net: -${stake:.2f} | Now on Step {state['current_step']} | Streak: {state['consecutive_losses']}")
+                status_log.info("Trade lost")
                 if asset_name:
                     state.setdefault("asset_stats", {}).setdefault(asset_name, {"wins":0,"losses":0,"draws":0})["losses"] = \
                         state["asset_stats"][asset_name].get("losses",0) + 1
@@ -750,6 +1343,7 @@ async def background_order_watchdog(trade_id, stake, meta=None):
                     state["alerts"].append(alert_msg)
                     state["is_running"] = False
                     logging.warning(alert_msg)
+                    status_log.info("Stopped: ran out of funds for next stake")
                 else:
                     next_stake = round(float(state["base_amount"]), 2)
                     for i in range(current_step):
@@ -769,12 +1363,16 @@ async def background_order_watchdog(trade_id, stake, meta=None):
                         state["alerts"].append(alert_msg)
                         state["is_running"] = False
                         logging.warning(alert_msg)
+                        status_log.info("Stopped: ran out of funds for next stake")
+            resolved = True
         except Exception as fallback_err:
             logging.critical(f"❌ RECOVERY SHIELD CRITICAL FAILURE: {fallback_err}")
             
     finally:
         # ALWAYS RELEASE LOCK: Ensure your system state is reset regardless of how the trade concludes
         state["is_trading"] = False
+        if resolved:
+            clear_pending_trade(trade_id)
 
 import json
 import logging
@@ -783,13 +1381,18 @@ async def strategy_loop():
     global state
     last_requested_asset = None
     last_requested_tf = None
+    target_announced = False   # So "TARGET REACHED" is logged once, not every second
 
     while True:
         if state["daily_profit"] >= state["daily_goal"]:
             state["is_running"] = False
-            logging.info("🎯 TARGET REACHED: Stopping bot.")
+            if not target_announced:
+                logging.info("🎯 TARGET REACHED: Stopping bot.")
+                status_log.info("Daily target reached — bot stopped")
+                target_announced = True
             await asyncio.sleep(1)
             continue
+        target_announced = False   # Back under target (e.g. after a new SYNC) — announce again next time it's reached
 
         if (state.get("is_running") and 
             not state.get("is_paused") and 
@@ -899,9 +1502,8 @@ async def strategy_loop():
 
                                 state["last_trade_time"] = current_time
                                 state["is_trading"] = True
-                                state["duration"] = chart_tf  # expiry matches the active timeframe
 
-                                logging.info(f"🎯 SIGNAL: {signal.upper()} | {chart_tf}s bar | Level: {state['current_step'] + 1} | Stake: ${stake}")
+                                logging.info(f"🎯 SIGNAL: {signal.upper()} | {chart_tf}s bar | {state.get('duration', chart_tf)}s expiry | Level: {state['current_step'] + 1} | Stake: ${stake}")
 
                                 state["daily_profit"] -= stake
 
@@ -914,9 +1516,15 @@ async def strategy_loop():
                                     "bar1_low": bar1["low"],   "bar1_close": bar1["close"],
                                 }
 
-                                await place_new_order(asset_str, stake, signal, meta=trade_meta)
+                                placed = await place_new_order(asset_str, stake, signal, meta=trade_meta)
 
-                                state["is_trading"] = False
+                                # A placed trade keeps the lock until its result is known —
+                                # background_order_watchdog releases it when it finishes.
+                                # Releasing it here (as before) let a new trade fire 15s later
+                                # on top of one whose result was still missing. Anything that
+                                # did NOT result in a tracked trade releases it right away.
+                                if placed != "TRACKING":
+                                    state["is_trading"] = False
 
                 # Handle timeout blocks safely without force-breaking token alignments
                 except (asyncio.TimeoutError, AttributeError):
@@ -943,7 +1551,7 @@ async def handle_request(request):
                 return int(float(val))
             except Exception: return default
 
-        if action != 'STATUS':
+        if action not in ('STATUS', 'AUTO_RESUME'):   # AUTO_RESUME repeats every second while manually paused; its real transitions are logged below
             logging.info(f"📥 UI ACTION: {action} | Asset: {data.get('asset')} | Min Payout: {data.get('min_payout')}")
 
         # --- 1. SYNC & START ACTION ---
@@ -970,18 +1578,25 @@ async def handle_request(request):
             # otherwise accept any timeframe — no hardcoded list to fall
             # out of sync with what PocketOption actually offers.
             requested_tf = int(data.get('chart_tf', 5))
+            try:
+                requested_duration = int(float(data.get('duration')))
+            except Exception:
+                requested_duration = requested_tf
+            if requested_duration <= 0:
+                requested_duration = requested_tf
             if not is_valid_timeframe(requested_tf):
                 return web.json_response({
                     "status": "error",
                     "message": f"'{requested_tf}' isn't a valid timeframe — must be a positive number of seconds."
                 }, status=400)
 
+            status_log.info("Bot active")
             state.update({
                 "active_asset": target_asset,
                 "base_amount": round(float(data.get('base_amount', 1.0)), 3),
                 "multipliers": data.get('multipliers', [1.0] * 10),
                 "chart_tf": requested_tf,
-                "duration": requested_tf,  # Expiry always matches the active timeframe
+                "duration": requested_duration,  # Trade length: the EXP (S) box (falls back to the chart timeframe if absent/invalid)
                 "daily_goal": float(data.get('daily_goal', 50.0)),
                 "min_payout": new_min, 
                 "funds_to_risk": float(data.get('funds_to_risk', 400.0)),
@@ -1003,12 +1618,39 @@ async def handle_request(request):
             state["bar_tracker"] = {}
             state["last_processed_bar"] = {}
 
+            # --- RESTART RECOVERY ---
+            # If the previous run died with a trade in flight (pending_trade.json
+            # still exists), put the ladder position back where it was and look
+            # the trade's result up on the page, instead of silently starting over
+            # at Step 0. The strategy loop is held (is_trading) until that's done.
+            if state.get("reconciling") and state.get("recover_snapshot"):
+                # A second SYNC arrived mid-recovery — keep the restored position.
+                snap = state["recover_snapshot"]
+                state["current_step"] = snap["step"]
+                state["daily_profit"] = snap["daily_profit"]
+                state["consecutive_losses"] = snap["consecutive_losses"]
+            elif state.get("pending_trade") is None:
+                cand = load_pending_trade()
+                if cand:
+                    age = time.time() - float(cand.get("placed_at", 0))
+                    if age <= PENDING_MAX_AGE_SEC:
+                        state["current_step"] = int(cand.get("step", 0))
+                        state["daily_profit"] = float(cand.get("daily_profit", 0.0))
+                        state["consecutive_losses"] = int(cand.get("consecutive_losses", 0))
+                        state["recover_snapshot"] = {
+                            "step": state["current_step"],
+                            "daily_profit": state["daily_profit"],
+                            "consecutive_losses": state["consecutive_losses"],
+                        }
+                        state["reconciling"] = True
+                        state["is_trading"] = True   # hold the strategy loop
+                        asyncio.create_task(run_startup_recovery(cand))
+                    else:
+                        logging.info("🗑️ Discarding an old unfinished-trade record (too old to trust).")
+                        clear_pending_trade()
+
             async def start_session():
                 try:
-                    if state.get("client"):
-                        try: await state["client"].disconnect()
-                        except Exception: pass
-
                     detected_is_demo = detect_demo_from_ssid(state["ssid"])
                     state["is_demo"] = detected_is_demo
                     logging.info(
@@ -1016,8 +1658,18 @@ async def handle_request(request):
                         f"(read directly from pasted SSID, not assumed)"
                     )
 
-                    state["client"] = AsyncPocketOptionClient(state["ssid"], is_demo=detected_is_demo)
-                    await state["client"].connect()
+                    # Same lock the reconnect monitor uses, so SYNC and an automatic
+                    # reconnect can never build connections at the same time. The old
+                    # client is torn down completely first (every leftover background
+                    # task, not just the newest) so it can't keep fighting this one.
+                    async with get_connect_lock():
+                        await teardown_client(state.get("client"))
+                        client = await connect_fresh_client()
+                        if client is None:
+                            logging.error("❌ SYNC could not connect. The connection monitor will keep trying in the background.")
+                            return
+                        state["client"] = client
+                        state["last_stream_time"] = time.time()
                     try:
                         await state["client"].subscribe_symbol_stream(
                             state["active_asset"], state["chart_tf"], on_live_tick
@@ -1025,6 +1677,7 @@ async def handle_request(request):
                     except Exception as e:
                         logging.error(f"⚠️ Stream subscription failed: {e}")
                     logging.info(f"✅ SYNC COMPLETE: Asset={state['active_asset']} | Payout={state['payout']}%")
+                    status_log.info("Connection successful")
                 except Exception as e:
                     logging.error(f"❌ Background Connection Error: {e}")
 
@@ -1046,10 +1699,14 @@ async def handle_request(request):
                 # fire its own trade on top of this one within the same
                 # martingale window.
                 state["last_trade_time"] = asyncio.get_event_loop().time()
+                placed = None
                 try:
-                    await place_new_order(user_asset, amount, direction)
+                    placed = await place_new_order(user_asset, amount, direction)
                 finally:
-                    state["is_trading"] = False
+                    # Same rule as the automated loop: a tracked trade keeps the
+                    # lock until its watchdog releases it.
+                    if placed != "TRACKING":
+                        state["is_trading"] = False
                     
             asyncio.create_task(manual_trade_worker())
             return web.json_response({"status": "ok"})
@@ -1116,6 +1773,7 @@ async def handle_request(request):
                 "scraped_payout": 0, # Kept structural key placeholder intact for UI payload parity
                 "min_payout": state["min_payout"],
                 "alerts": state["alerts"],
+                "reconcile": state.get("reconcile_request"),  # content script reads this to look a trade's result up on the page
                 "last_trade": {"asset": state["active_asset"]}
             })
 
@@ -1151,7 +1809,7 @@ async def handle_request(request):
             # this can't drift out of sync with what's actually valid.
             # A typo here would previously sail through silently and only
             # fail later, quietly, when the engine tried to subscribe.
-            if new_asset not in ASSETS:
+            if new_asset not in ASSETS and not ensure_asset_accepted(new_asset):
                 return web.json_response({
                     "status": "error",
                     "message": f"'{new_asset_raw}' is not a recognized asset. Check the spelling and try again."
@@ -1182,6 +1840,12 @@ async def handle_request(request):
                 "daily_profit": state.get("daily_profit", 0),
             })
 
+        # --- 3c. PAGE RESULT REPORT (content script → engine) ---
+        if action == 'RECONCILE_RESULT':
+            state["reconcile_result"] = {k: data.get(k) for k in
+                ("request_id", "outcome", "returned", "net", "matches", "known_before")}
+            return web.json_response({"status": "ok"})
+
         # --- 4. STANDARD ACTIONS ---
         if action == 'STOP': 
             state["is_running"] = False 
@@ -1196,6 +1860,7 @@ async def handle_request(request):
             state["is_paused"] = True
             state["manual_pause"] = True  # Manual override — auto resume will not clear this
             logging.info(f"⏸️ MANUAL PAUSE: {state.get('active_asset', '?')}")
+            status_log.info("Bot paused")
             return web.json_response({"status": "ok"})
 
         if action == 'AUTO_PAUSE':
@@ -1217,6 +1882,7 @@ async def handle_request(request):
             state["is_paused"] = False
             state["manual_pause"] = False
             logging.info(f"▶️ MANUAL RESUME: {state.get('active_asset', '?')}")
+            status_log.info("Bot active")
             return web.json_response({"status": "ok"})
 
         if action == 'AUTO_RESUME':
@@ -1224,6 +1890,7 @@ async def handle_request(request):
             if not state.get("manual_pause", False):
                 if state.get("is_paused"):
                     logging.info(f"▶️ AUTO-RESUME: {state.get('active_asset', '?')} payout recovered and stable")
+                    status_log.info("Resumed: payout recovered")
                 state["is_paused"] = False
             return web.json_response({"status": "ok"})
 
@@ -1231,6 +1898,7 @@ async def handle_request(request):
             state["is_paused"] = not state["is_paused"]
             state["manual_pause"] = state["is_paused"]  # Sync manual_pause with toggled state
             logging.info(f"{'⏸️ MANUAL PAUSE' if state['is_paused'] else '▶️ MANUAL RESUME'} (toggle): {state.get('active_asset', '?')}")
+            status_log.info("Bot paused" if state["is_paused"] else "Bot active")
             return web.json_response({"status": "ok"})
 
         return web.json_response({"status": "unknown"})
