@@ -392,9 +392,12 @@ const initZigZagBot = () => {
             const currentAsset = document.getElementById('manual_asset')?.value || '';
             const scrapedPayout = scrapeTradePanelPayout();
             
-            const r = await fetch(API_URL, { 
-                method: "POST", 
-                body: JSON.stringify({ action: 'STATUS', scraped_payout: scrapedPayout, final_payout: lastComputedPayout }) 
+            const r = await fetch(API_URL, {
+                method: "POST",
+                // min_payout rides along on every background poll (not just SYNC)
+                // so changing it in the panel takes effect live, within a second,
+                // without touching step/stake/goal the way a full re-sync would.
+                body: JSON.stringify({ action: 'STATUS', scraped_payout: scrapedPayout, final_payout: lastComputedPayout, min_payout: minP })
             });
             const d = await r.json();
             
