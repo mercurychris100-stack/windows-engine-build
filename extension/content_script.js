@@ -253,8 +253,18 @@ const initZigZagBot = () => {
     let outOfFundsAlerted = false;
     let disconnectedAlerted = false;
     let engineSyncedAlerted = false;
-    let payoutStableSeconds = 0; 
+    let payoutStableSeconds = 0;
     let lastComputedPayout = 0; // This cycle's final scraped-vs-websocket decision, sent to the engine on the NEXT poll
+
+    // Pinned once, at the moment SYNC is clicked, from whatever asset was
+    // typed in at that moment — true if it was an OTC pair, false if not.
+    // Auto-switching only ever proposes assets in this SAME category for
+    // the rest of the session, even after several switches, so an OTC
+    // session never drifts into non-OTC pairs or vice versa.
+    let syncedCategoryIsOtc = null;
+    let lastAutoSwitchAttempt = 0; // throttle — no point hammering this every poll tick
+    let payoutLowSince = 0; // 0 = currently fine; timestamp = been below minimum continuously since then
+    const AUTO_SWITCH_WAIT_MS = 10 * 60 * 1000; // give the original asset a full 10 minutes to recover before trying elsewhere
 
     // --- ALERT RESETTER ---
     document.addEventListener('click', (e) => {
@@ -265,9 +275,44 @@ const initZigZagBot = () => {
             engineSyncedAlerted = false;
             payoutStableSeconds = 0;
             shownEngineAlerts.clear();
-            console.log("♻️ Sniper Alerts Reset for new session.");
+            const startAsset = document.getElementById('manual_asset')?.value || '';
+            syncedCategoryIsOtc = startAsset.toUpperCase().includes('OTC');
+            console.log(`♻️ Sniper Alerts Reset for new session. Category pinned: ${syncedCategoryIsOtc ? 'OTC' : 'non-OTC'}`);
         }
     });
+
+    // Reads PocketOption's own asset-list panel (the sidebar showing every
+    // pair with its live payout — confirmed structure: li.alist__item >
+    // a.alist__link > span.alist__label (name) + span.alist__payout (%)).
+    // Returns every visible row as {label, payout, isOtc}; rows that don't
+    // parse cleanly are skipped rather than guessed at.
+    const scrapeAssetList = () => {
+        const out = [];
+        try {
+            document.querySelectorAll('.alist__item').forEach(li => {
+                const labelEl = li.querySelector('.alist__label');
+                const payoutEl = li.querySelector('.alist__payout');
+                if (!labelEl || !payoutEl) return;
+                const label = (labelEl.textContent || '').trim();
+                const payoutMatch = (payoutEl.textContent || '').match(/(\d+)/);
+                if (!label || !payoutMatch) return;
+                const payout = parseInt(payoutMatch[1]);
+                if (isNaN(payout)) return;
+                out.push({ label, payout, isOtc: label.toUpperCase().includes('OTC') });
+            });
+        } catch (e) {}
+        return out;
+    };
+
+    // Looks up one specific asset's payout straight from the sidebar list,
+    // by matching its display name (e.g. "AUD/CAD"). Unlike the trade-panel
+    // scrape, this works whether or not that asset's chart is currently
+    // open — the sidebar always shows every asset's payout at once.
+    const scrapeSidebarPayoutFor = (base) => {
+        if (!base) return 0;
+        const match = scrapeAssetList().find(c => c.label.toUpperCase().replace(' OTC', '') === base);
+        return match ? match.payout : 0;
+    };
 
     // --- AUDIO ENGINE ---
     const playAlertSound = (type = 'default') => {
@@ -412,25 +457,27 @@ const initZigZagBot = () => {
                 const virtualBalance = riskVal + d.daily_profit;
                 const nextStake = parseFloat(d.current_stake) || 0;
 
-                // Payout selection rule:
-                // - If the asset actually open on the chart right now matches
-                //   what the bot is trading, the sidebar's scraped payout for
-                //   it is genuinely live — take whichever of scraped/websocket
-                //   is bigger (websocket has been observed running lower).
-                // - If they don't match, the sidebar entry for the traded
-                //   asset may be a stale/cached figure since it isn't the
-                //   asset actually loaded on the chart — trust websocket only.
+                // Payout selection rule (page first, websocket as fallback):
+                // - The sidebar list now gives a reliable page-scraped payout
+                //   for the TRADED asset specifically, by name — correct
+                //   whether or not that asset's own chart happens to be open.
+                // - The trade-panel scrape is still used too, but only counts
+                //   when the open chart actually matches the traded asset
+                //   (otherwise that number belongs to a different pair).
+                // - Whichever page source(s) found something, take the
+                //   bigger of those vs. websocket (websocket has been
+                //   observed running lower) — websocket is the fallback
+                //   only when neither page source found anything at all.
                 let wsPayload = Number(d.payout) || 0;
                 const tradedBase = symbolToDisplayName(currentAsset).toUpperCase().replace(' OTC', '');
                 const openBase = getCurrentlyOpenAsset();
                 const assetMatchesChart = openBase && (openBase === tradedBase);
 
-                let liveApiPayout;
-                if (assetMatchesChart && scrapedPayout > 0) {
-                    liveApiPayout = Math.max(scrapedPayout, wsPayload);
-                } else {
-                    liveApiPayout = wsPayload;
-                }
+                const sidebarPayout = scrapeSidebarPayoutFor(tradedBase);
+                const chartScrapedPayout = (assetMatchesChart && scrapedPayout > 0) ? scrapedPayout : 0;
+                const pagePayout = Math.max(sidebarPayout, chartScrapedPayout);
+
+                let liveApiPayout = pagePayout > 0 ? Math.max(pagePayout, wsPayload) : wsPayload;
                 lastComputedPayout = liveApiPayout; // Sent to the engine on the NEXT poll cycle
                 let isBelowMinimum = (liveApiPayout > 0 && liveApiPayout < minP);
 
@@ -472,9 +519,19 @@ const initZigZagBot = () => {
 
                 // --- 10-Second Stability Counter Logic ---
                 if (isBelowMinimum) {
-                    payoutStableSeconds = 0; 
+                    payoutStableSeconds = 0;
                 } else if (liveApiPayout >= minP) {
-                    payoutStableSeconds++; 
+                    payoutStableSeconds++;
+                }
+
+                // --- How long has payout been continuously low? ---
+                // Reset the instant it recovers even briefly — this has to be
+                // a clean, unbroken 10 minutes below minimum before auto-switch
+                // is allowed to even consider jumping elsewhere.
+                if (isBelowMinimum) {
+                    if (payoutLowSince === 0) payoutLowSince = Date.now();
+                } else {
+                    payoutLowSince = 0;
                 }
 
                 if (!d.is_running) {
@@ -496,6 +553,15 @@ const initZigZagBot = () => {
                     
                     if (isWaitingToStabilize) {
                         if (watchEl) watchEl.innerText = `CONFIRMING STABILITY (${10 - payoutStableSeconds}s)...`;
+                    } else if (isBelowMinimum && payoutLowSince > 0) {
+                        const remainMs = AUTO_SWITCH_WAIT_MS - (Date.now() - payoutLowSince);
+                        if (remainMs > 0) {
+                            const remainMin = Math.floor(remainMs / 60000);
+                            const remainSec = Math.floor((remainMs % 60000) / 1000);
+                            if (watchEl) watchEl.innerText = `LOW PAYOUT — AUTO-SWITCH IN ${remainMin}:${String(remainSec).padStart(2, '0')}`;
+                        } else {
+                            if (watchEl) watchEl.innerText = `LOW PAYOUT — LOOKING FOR BETTER ASSET...`;
+                        }
                     } else {
                         if (watchEl) watchEl.innerText = `READY (STAKE: $${nextStake})`;
                     }
@@ -510,8 +576,50 @@ const initZigZagBot = () => {
                         // blocked AUTO_RESUME from ever clearing it later,
                         // even once payout genuinely recovered.
                         if (!d.is_paused && !payoutAlerted) fetch(API_URL, { method: "POST", body: JSON.stringify({action: 'AUTO_PAUSE'}) });
+
+                        // --- AUTO ASSET SWITCH ---
+                        // Gives the ORIGINAL asset a full 10 minutes of being
+                        // continuously below minimum before even considering
+                        // jumping elsewhere — a brief dip doesn't trigger this,
+                        // only a payout that genuinely isn't coming back soon.
+                        // Once that 10-minute mark passes, look at every other
+                        // pair in the SAME category (pinned at sync time — OTC
+                        // stays OTC, non-OTC stays non-OTC) and jump to whichever
+                        // one already has an acceptable payout right now.
+                        // Throttled to once every 5s after that so this doesn't
+                        // hammer the engine every single 1s poll while nothing
+                        // better exists yet. Silently does nothing if manually
+                        // paused (engine double-checks this too) or if the
+                        // page's asset-list panel isn't open/visible to scrape.
+                        const nowTs = Date.now();
+                        const waitedLongEnough = payoutLowSince > 0 && (nowTs - payoutLowSince) >= AUTO_SWITCH_WAIT_MS;
+                        if (waitedLongEnough && !d.manual_pause && syncedCategoryIsOtc !== null && (nowTs - lastAutoSwitchAttempt) > 5000) {
+                            lastAutoSwitchAttempt = nowTs;
+                            const candidates = scrapeAssetList()
+                                .filter(c => c.isOtc === syncedCategoryIsOtc)
+                                .filter(c => c.payout >= minP)
+                                .filter(c => c.label.toUpperCase().replace(' OTC', '') !== tradedBase)
+                                .sort((a, b) => b.payout - a.payout);
+                            if (candidates.length > 0) {
+                                const best = candidates[0];
+                                console.log(`🔀 Proposing auto-switch: ${tradedBase} (${liveApiPayout}%) -> ${best.label} (${best.payout}%)`);
+                                fetch(API_URL, { method: "POST", body: JSON.stringify({ action: 'AUTO_SWITCH_ASSET', asset: best.label }) })
+                                    .then(resp => resp.json())
+                                    .then(resp => {
+                                        // Keep the panel's own asset box in sync so
+                                        // the next poll's tradedBase/currentAsset
+                                        // reflect what the engine actually switched
+                                        // to, instead of going stale.
+                                        if (resp && resp.status === 'ok' && resp.active_asset) {
+                                            const manualIn = document.getElementById('manual_asset');
+                                            if (manualIn) manualIn.value = best.label;
+                                        }
+                                    })
+                                    .catch(() => {});
+                            }
+                        }
                     }
-                } 
+                }
                 else {
                     modeEl.innerText = "ACTIVE";
                     modeEl.style.color = "#00ff88";
