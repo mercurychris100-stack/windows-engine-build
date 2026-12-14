@@ -305,13 +305,75 @@ const initZigZagBot = () => {
     };
 
     // Looks up one specific asset's payout straight from the sidebar list,
-    // by matching its display name (e.g. "AUD/CAD"). Unlike the trade-panel
-    // scrape, this works whether or not that asset's chart is currently
-    // open — the sidebar always shows every asset's payout at once.
+    // by matching its display name (e.g. "AUD/CAD"). Only works while the
+    // sidebar panel is actually open in the DOM — confirmed via live
+    // testing that these row nodes aren't rendered while the panel is
+    // closed, so this returns nothing until selectAssetOnPage() (below)
+    // has opened it.
     const scrapeSidebarPayoutFor = (base) => {
         if (!base) return 0;
         const match = scrapeAssetList().find(c => c.label.toUpperCase().replace(' OTC', '') === base);
         return match ? match.payout : 0;
+    };
+
+    // --- CLICK-TO-PICK ASSET SELECTOR ---
+    // Actually opens PocketOption's own asset-list sidebar and clicks the
+    // matching row — the same two clicks a human makes — instead of just
+    // reading whatever happens to already be in the DOM. This is what
+    // keeps the chart genuinely loaded on the traded asset afterward, so
+    // the existing trade-panel payout scrape (which only counts when the
+    // open chart matches the traded asset) stays accurate continuously,
+    // with no repeated flicker-open-and-close needed.
+    //   1. Opener: <a class="pair-number-wrap"> — the "SYMBOL ▼" box at
+    //      the top-left of the chart. Clicking it mounts the sidebar's
+    //      row DOM (li.alist__item) if it isn't already open.
+    //   2. Row: li.alist__item > span.alist__label (matched by text) >
+    //      a.alist__link is the actual clickable element that loads that
+    //      asset's chart — the <li> itself is not clickable.
+    // Accepts either a raw bot symbol ("NZDUSD_otc") or an already
+    // page-formatted label ("NZD/USD OTC").
+    const selectAssetOnPage = async (assetSymbolOrLabel) => {
+        try {
+            if (!assetSymbolOrLabel) return false;
+            const targetLabel = assetSymbolOrLabel.includes('/')
+                ? assetSymbolOrLabel.toUpperCase()
+                : symbolToDisplayName(assetSymbolOrLabel).toUpperCase();
+            const targetBase = targetLabel.replace(' OTC', '');
+
+            // Already on the right chart — nothing to click.
+            if (getCurrentlyOpenAsset() === targetBase) return true;
+
+            // Open the sidebar if its row DOM isn't present yet.
+            if (scrapeAssetList().length === 0) {
+                const opener = document.querySelector('a.pair-number-wrap');
+                if (!opener) {
+                    console.warn('⚠️ selectAssetOnPage: asset-list opener (a.pair-number-wrap) not found on page.');
+                    return false;
+                }
+                opener.click();
+                await new Promise(r => setTimeout(r, 400)); // let React mount the rows
+            }
+
+            const row = Array.from(document.querySelectorAll('.alist__item')).find(li => {
+                const labelEl = li.querySelector('.alist__label');
+                return labelEl && labelEl.textContent.trim().toUpperCase() === targetLabel;
+            });
+            if (!row) {
+                console.warn(`⚠️ selectAssetOnPage: "${targetLabel}" not found in the sidebar list.`);
+                return false;
+            }
+            const link = row.querySelector('.alist__link');
+            if (!link) return false;
+            link.click();
+
+            // Give the page a moment to actually swap the chart before
+            // anything downstream reads .current-symbol or scrapes payout.
+            await new Promise(r => setTimeout(r, 500));
+            return getCurrentlyOpenAsset() === targetBase;
+        } catch (e) {
+            console.error('selectAssetOnPage failed:', e);
+            return false;
+        }
     };
 
     // --- AUDIO ENGINE ---
@@ -457,27 +519,43 @@ const initZigZagBot = () => {
                 const virtualBalance = riskVal + d.daily_profit;
                 const nextStake = parseFloat(d.current_stake) || 0;
 
-                // Payout selection rule (page first, websocket as fallback):
-                // - The sidebar list now gives a reliable page-scraped payout
-                //   for the TRADED asset specifically, by name — correct
-                //   whether or not that asset's own chart happens to be open.
-                // - The trade-panel scrape is still used too, but only counts
-                //   when the open chart actually matches the traded asset
-                //   (otherwise that number belongs to a different pair).
+                // Payout selection rule (page first, websocket as fallback)
+                // — but ONLY on demo. Confirmed by live testing on
+                // 2026-12-12: the websocket number stays consistent with
+                // the real page on a live account, so there's no mismatch
+                // to correct for there — skip all DOM scraping on live
+                // entirely and just trust the websocket number directly.
+                // On demo, where the mismatch is real:
+                // - The sidebar list gives a page-scraped payout for the
+                //   TRADED asset specifically, by name — correct whether or
+                //   not that asset's own chart happens to be open.
+                // - The trade-panel scrape is still used too, but only
+                //   counts when the open chart actually matches the traded
+                //   asset (otherwise that number belongs to a different pair).
                 // - Whichever page source(s) found something, take the
                 //   bigger of those vs. websocket (websocket has been
-                //   observed running lower) — websocket is the fallback
-                //   only when neither page source found anything at all.
+                //   observed running lower on demo) — websocket is the
+                //   fallback only when neither page source found anything.
                 let wsPayload = Number(d.payout) || 0;
+                // Needed below regardless of demo/live (the auto-switch
+                // block further down references tradedBase too), so this
+                // stays outside the branch even though live doesn't use it
+                // for payout itself.
                 const tradedBase = symbolToDisplayName(currentAsset).toUpperCase().replace(' OTC', '');
                 const openBase = getCurrentlyOpenAsset();
-                const assetMatchesChart = openBase && (openBase === tradedBase);
 
-                const sidebarPayout = scrapeSidebarPayoutFor(tradedBase);
-                const chartScrapedPayout = (assetMatchesChart && scrapedPayout > 0) ? scrapedPayout : 0;
-                const pagePayout = Math.max(sidebarPayout, chartScrapedPayout);
+                let liveApiPayout;
+                if (d.is_demo === false) {
+                    // Live account — websocket alone is the trusted source.
+                    liveApiPayout = wsPayload;
+                } else {
+                    const assetMatchesChart = openBase && (openBase === tradedBase);
+                    const sidebarPayout = scrapeSidebarPayoutFor(tradedBase);
+                    const chartScrapedPayout = (assetMatchesChart && scrapedPayout > 0) ? scrapedPayout : 0;
+                    const pagePayout = Math.max(sidebarPayout, chartScrapedPayout);
 
-                let liveApiPayout = pagePayout > 0 ? Math.max(pagePayout, wsPayload) : wsPayload;
+                    liveApiPayout = pagePayout > 0 ? Math.max(pagePayout, wsPayload) : wsPayload;
+                }
                 lastComputedPayout = liveApiPayout; // Sent to the engine on the NEXT poll cycle
                 let isBelowMinimum = (liveApiPayout > 0 && liveApiPayout < minP);
 
@@ -509,7 +587,8 @@ const initZigZagBot = () => {
                 if (d.alerts && Array.isArray(d.alerts) && d.alerts.length > 0) {
                     d.alerts.forEach(msg => {
                         // Only show critical stop alerts as popups — filter by emoji markers
-                        if ((msg.includes('🚨') || msg.includes('🛑')) && !shownEngineAlerts.has(msg)) {
+                        // (🔒 = trial/license lock events, e.g. TRIAL EXPIRED)
+                        if ((msg.includes('🚨') || msg.includes('🛑') || msg.includes('🔒')) && !shownEngineAlerts.has(msg)) {
                             shownEngineAlerts.add(msg);
                             playAlertSound('danger');
                             alert(msg);
@@ -591,9 +670,12 @@ const initZigZagBot = () => {
                         // better exists yet. Silently does nothing if manually
                         // paused (engine double-checks this too) or if the
                         // page's asset-list panel isn't open/visible to scrape.
+                        // Demo-only for now — on live we trust the websocket
+                        // payout directly and haven't built a live-safe way
+                        // to scan other assets without DOM-scraping yet.
                         const nowTs = Date.now();
                         const waitedLongEnough = payoutLowSince > 0 && (nowTs - payoutLowSince) >= AUTO_SWITCH_WAIT_MS;
-                        if (waitedLongEnough && !d.manual_pause && syncedCategoryIsOtc !== null && (nowTs - lastAutoSwitchAttempt) > 5000) {
+                        if (d.is_demo !== false && waitedLongEnough && !d.manual_pause && syncedCategoryIsOtc !== null && (nowTs - lastAutoSwitchAttempt) > 5000) {
                             lastAutoSwitchAttempt = nowTs;
                             const candidates = scrapeAssetList()
                                 .filter(c => c.isOtc === syncedCategoryIsOtc)
@@ -605,7 +687,7 @@ const initZigZagBot = () => {
                                 console.log(`🔀 Proposing auto-switch: ${tradedBase} (${liveApiPayout}%) -> ${best.label} (${best.payout}%)`);
                                 fetch(API_URL, { method: "POST", body: JSON.stringify({ action: 'AUTO_SWITCH_ASSET', asset: best.label }) })
                                     .then(resp => resp.json())
-                                    .then(resp => {
+                                    .then(async (resp) => {
                                         // Keep the panel's own asset box in sync so
                                         // the next poll's tradedBase/currentAsset
                                         // reflect what the engine actually switched
@@ -613,6 +695,11 @@ const initZigZagBot = () => {
                                         if (resp && resp.status === 'ok' && resp.active_asset) {
                                             const manualIn = document.getElementById('manual_asset');
                                             if (manualIn) manualIn.value = best.label;
+                                            // Actually click-select the new asset on
+                                            // the page too — this is what keeps the
+                                            // trade-panel payout scrape accurate for
+                                            // it afterward, same as at SYNC.
+                                            await selectAssetOnPage(best.label);
                                         }
                                     })
                                     .catch(() => {});
@@ -697,9 +784,15 @@ const initZigZagBot = () => {
 
     // --- BUTTON ACTIONS ---
     document.getElementById('sync').onclick = async () => {
+        const startAssetValue = document.getElementById('manual_asset').value;
+        // Click-select the asset on the page itself before syncing, so the
+        // chart is genuinely loaded on it from the start. Harmless to do
+        // on live too (just puts the right chart on screen); the engine's
+        // own payout/auto-switch logic still only relies on this for demo.
+        await selectAssetOnPage(startAssetValue);
         const payload = {
             action: 'SYNC',
-            asset: document.getElementById('manual_asset').value,
+            asset: startAssetValue,
             ssid: (capturedSsid && !ssidManualEdit) ? capturedSsid : document.getElementById('token').value.trim(),
             funds_to_risk: parseFloat(document.getElementById('funds_to_risk').value),
             base_amount: parseFloat(document.getElementById('base').value),
@@ -738,6 +831,8 @@ const initZigZagBot = () => {
 
         const newAsset = document.getElementById('manual_asset').value;
         if (!newAsset) return;
+
+        await selectAssetOnPage(newAsset);
 
         const res = await fetch(API_URL, {
             method: "POST",
