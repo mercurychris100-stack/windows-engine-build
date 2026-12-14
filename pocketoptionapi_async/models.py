@@ -177,9 +177,18 @@ class Order(BaseModel):
         """
         Validator to ensure the order duration meets a minimum requirement.
         This prevents orders with impractically short durations.
+
+        Lowered from 5s to 3s (2026-12-12) to match PocketOption's actual
+        OTC floor and the already-lowered API_LIMITS["min_duration"] in
+        constants.py (that constant alone wasn't enough — this validator
+        is a separate, independent check on the Order model itself, and
+        was still hardcoded at 5 even after API_LIMITS was changed).
+        Real-market (non-OTC) pairs are still kept at 60s minimum, but
+        that floor is enforced in engine.py (asset-aware), not here —
+        this model has no way to know which asset is OTC.
         """
-        if v < 5:  # minimum 5 seconds
-            raise ValueError("Duration must be at least 5 seconds")
+        if v < 3:  # minimum 3 seconds (PocketOption's real OTC floor)
+            raise ValueError("Duration must be at least 3 seconds")
         return v
 
 
