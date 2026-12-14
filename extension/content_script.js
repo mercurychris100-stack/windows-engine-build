@@ -264,7 +264,7 @@ const initZigZagBot = () => {
     let syncedCategoryIsOtc = null;
     let lastAutoSwitchAttempt = 0; // throttle — no point hammering this every poll tick
     let payoutLowSince = 0; // 0 = currently fine; timestamp = been below minimum continuously since then
-    const AUTO_SWITCH_WAIT_MS = 10 * 60 * 1000; // give the original asset a full 10 minutes to recover before trying elsewhere
+    const AUTO_SWITCH_WAIT_MS = 5 * 60 * 1000; // give the original asset 5 minutes to recover before trying elsewhere
 
     // --- ASSET-LIST "JUST OPENED" SETTLE GUARD ---
     // Confirmed by live testing: PocketOption's own sidebar briefly shows a
