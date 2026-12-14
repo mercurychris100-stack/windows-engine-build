@@ -166,6 +166,9 @@ state = {
     "min_payout": 90,
     "content_payout": None,       # Content script's own scraped-vs-websocket decision
     "content_payout_time": 0,     # When content_payout was last reported, for freshness checks
+    "live_low_payout_since": 0,   # Live-only engine-side auto-switch: 0 = fine, timestamp = been
+                                   # continuously paused for low payout since then (no DOM involved)
+    "live_last_auto_switch_attempt": 0,  # Throttle for the live auto-switch scan below
     "active_asset": "EURUSD_otc",
     "last_trade": {"asset": "EURUSD_otc", "status": "WAITING"},
     
@@ -284,12 +287,18 @@ def detect_demo_from_ssid(raw_ssid: str) -> bool:
 # data — never the PC's clock. Turning the computer's clock back changes
 # nothing here, because the PC's clock is never read or trusted at all.
 #
-# The first server time ever seen is written to trial.dat ONCE, together with
-# a signature. Every time after that, the engine only ever READS that file
-# and compares it to the current server time — nothing here "counts seconds"
-# while the bot is closed; it simply re-checks the gap between two numbers
-# each time it runs. Hand-editing trial.dat breaks the signature, which is
-# treated as an already-expired trial, not a free reset.
+# The first server time ever seen is written ONCE to TWO places: the obvious
+# trial.dat next to the exe, and a second, inconspicuous "shadow" copy tucked
+# into a normal per-user system folder far away from the exe. Every run after
+# that, the engine only ever READS both files and requires them to still
+# agree — nothing here "counts seconds" while the bot is closed; it simply
+# re-checks the gap between two numbers each time it runs.
+#
+# This is what makes deleting trial.dat alone no longer a free reset: the
+# shadow copy survives in a location nobody deleting "the trial file next to
+# the exe" would think to look for, so the two no longer match, and a
+# mismatch (or either copy being tampered with) is treated as an already-
+# expired trial, not a clean slate.
 # ==============================================================================
 TRIAL_HOURS = 72
 TRIAL_PATH = "trial.dat"
@@ -301,30 +310,83 @@ def _trial_sig(ts_str: str) -> str:
     return hashlib.sha256(f"{TRIAL_SECRET}:{ts_str}".encode("utf-8")).hexdigest()
 
 
-def _load_trial_start():
-    """Returns the saved server-time the trial started at, 'TAMPERED' if the
-    file exists but its signature doesn't match, or None if there's no file
-    yet (first run ever)."""
+def _trial_shadow_path():
+    """Where the second, hidden copy of the trial record lives — a normal-
+    looking per-user system folder, nowhere near the exe or trial.dat, so
+    finding and deleting one doesn't mean finding the other."""
     try:
-        if os.path.exists(TRIAL_PATH):
-            raw = open(TRIAL_PATH, "r", encoding="utf-8").read().strip()
+        if sys.platform == 'win32':
+            base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+            d = os.path.join(base, "Microsoft", "WindowsCache")
+        elif sys.platform == 'darwin':
+            d = os.path.join(os.path.expanduser("~"), "Library", "Caches", ".sysmeta")
+        else:
+            d = os.path.join(os.path.expanduser("~"), ".cache", ".sysmeta")
+        os.makedirs(d, exist_ok=True)
+        return os.path.join(d, "runtime.dat")
+    except Exception as e:
+        logging.debug(f"_trial_shadow_path failed: {e}")
+        return None  # if this ever fails, trial.dat alone still protects as before
+
+
+def _read_trial_file(path):
+    """Returns the signed server-time from ONE trial file: a float if valid,
+    'TAMPERED' if the file exists but its signature doesn't match (corrupt,
+    hand-edited, or rolled back), or None if the file doesn't exist at all."""
+    try:
+        if path and os.path.exists(path):
+            raw = open(path, "r", encoding="utf-8").read().strip()
             ts_str, sig = raw.split("|", 1)
             if sig == _trial_sig(ts_str):
                 return float(ts_str)
             return "TAMPERED"
     except Exception as e:
-        logging.debug(f"_load_trial_start failed: {e}")
+        logging.debug(f"_read_trial_file({path}) failed: {e}")
         return "TAMPERED"  # an unreadable/corrupt file is treated the same as tampering, not a free reset
     return None
 
 
-def _save_trial_start(server_time: float):
+def _write_trial_file(path, server_time: float):
     try:
+        if not path:
+            return
         ts_str = repr(float(server_time))
-        with open(TRIAL_PATH, "w", encoding="utf-8") as f:
+        with open(path, "w", encoding="utf-8") as f:
             f.write(f"{ts_str}|{_trial_sig(ts_str)}")
     except Exception as e:
-        logging.debug(f"_save_trial_start failed: {e}")
+        logging.debug(f"_write_trial_file({path}) failed: {e}")
+
+
+def _load_trial_start():
+    """Reads BOTH the visible trial.dat and the hidden shadow copy and
+    requires them to still agree. Either one missing or mismatched — after
+    the trial has already started once — is treated as tampering, not a free
+    reset: resetting the trial now means finding and deleting both copies
+    (one of which is deliberately not where anyone would expect it)."""
+    shadow_path = _trial_shadow_path()
+    primary = _read_trial_file(TRIAL_PATH)
+    shadow = _read_trial_file(shadow_path)
+
+    if primary == "TAMPERED" or shadow == "TAMPERED":
+        return "TAMPERED"
+
+    if primary is None and shadow is None:
+        return None  # genuinely first run ever — neither copy exists
+
+    if primary is None or shadow is None:
+        # One copy is missing but the other survived — someone (or something)
+        # deleted just one of the two. Exactly the case this guards against.
+        return "TAMPERED"
+
+    if abs(primary - shadow) > 5:  # tiny slack for float round-tripping only
+        return "TAMPERED"
+
+    return primary
+
+
+def _save_trial_start(server_time: float):
+    _write_trial_file(TRIAL_PATH, server_time)
+    _write_trial_file(_trial_shadow_path(), server_time)
 
 
 def check_trial_expired(server_time: float) -> bool:
@@ -560,10 +622,51 @@ async def run_startup_recovery(pend):
         if res and res.get("outcome") in ("WIN", "LOSS", "DRAW"):
             apply_recovered_result(pend, res, source="page")
         else:
-            logging.warning(
-                f"♻️ RECOVERY: result could not be confirmed. Staying on Step {state.get('current_step', 0)} "
-                f"(same step repeats, nothing guessed)."
-            )
+            # SECOND CHOICE: the page couldn't confirm it (tab not open, extension
+            # not running, trade already scrolled out of the recent list). Rather
+            # than silently guessing OR blindly repeating the pre-trade step —
+            # which would wrongly keep a higher martingale stake alive forever if
+            # this trade had actually won — compare the account balance from
+            # right before this trade was placed to the balance right now. Same
+            # technique the live watchdog already uses when its own page lookup
+            # fails; this just makes it available after a restart too, since
+            # pre_trade_balance is now saved into pending_trade.json itself.
+            pre_balance = pend.get("pre_trade_balance")
+            stake = float(pend.get("stake", 0))
+            if pre_balance is None:
+                logging.warning(
+                    f"♻️ RECOVERY: result could not be confirmed, and no pre-trade "
+                    f"balance was saved for this trade either. Staying on Step "
+                    f"{state.get('current_step', 0)} (nothing left to guess from)."
+                )
+            else:
+                try:
+                    c = state.get("client")
+                    account_data = await asyncio.wait_for(c.get_balance(), timeout=5.0)
+                    if hasattr(account_data, 'balance'):
+                        remote_balance = float(account_data.balance)
+                    elif isinstance(account_data, dict):
+                        remote_balance = float(account_data.get("balance", 0) or account_data.get("data", {}).get("balance", 0))
+                    else:
+                        remote_balance = float(account_data)
+
+                    pre_balance = float(pre_balance)
+                    if abs(remote_balance - pre_balance) < 0.01:
+                        balance_res = {"outcome": "DRAW"}
+                    elif remote_balance > pre_balance:
+                        balance_res = {"outcome": "WIN", "net": remote_balance - pre_balance}
+                    else:
+                        balance_res = {"outcome": "LOSS"}
+                    logging.warning(
+                        f"♻️ RECOVERY: page couldn't confirm it, so using the balance "
+                        f"change since this trade was placed instead -> {balance_res['outcome']}"
+                    )
+                    apply_recovered_result(pend, balance_res, source="balance")
+                except Exception as bal_err:
+                    logging.error(
+                        f"❌ RECOVERY: balance-delta fallback also failed ({bal_err}). "
+                        f"Staying on Step {state.get('current_step', 0)} (nothing left to guess from)."
+                    )
         clear_pending_trade(pend.get("trade_id"))
     except Exception as e:
         logging.error(f"❌ Startup recovery error: {e}")
@@ -763,6 +866,9 @@ async def connection_monitor():
         await asyncio.sleep(CONNECTION_CHECK_SEC)
 
 
+LIVE_AUTO_SWITCH_WAIT_SECONDS = 10 * 60  # Same 10-minute grace period as the demo content script
+
+
 async def payout_monitor():
     global state
     while True:
@@ -830,6 +936,69 @@ async def payout_monitor():
                     if not was_paused:
                         logging.warning(f"⏸️ AUTO-PAUSED: {asset} data feed lagging (no payout data from either source)")
                         status_log.info("Paused: payout too low")
+
+                # --- LIVE-ONLY ENGINE-SIDE AUTO-SWITCH ---
+                # On demo, the content script scrapes the page's own asset
+                # list and proposes a candidate via AUTO_SWITCH_ASSET — a
+                # DOM-dependent path. On live there's no need for any of
+                # that: the same p_map fetched above already carries many
+                # assets' live payouts straight from the websocket feed
+                # (confirmed consistent with the real page on live, unlike
+                # demo), so the engine can scan it directly and switch
+                # itself — no DOM, no content script round-trip at all.
+                if state.get("is_demo") is False:
+                    if state.get("is_paused") and not state.get("manual_pause", False):
+                        if state.get("live_low_payout_since", 0) == 0:
+                            state["live_low_payout_since"] = time.time()
+                    else:
+                        state["live_low_payout_since"] = 0
+
+                    waited_long_enough = (
+                        state.get("live_low_payout_since", 0) > 0
+                        and (time.time() - state["live_low_payout_since"]) >= LIVE_AUTO_SWITCH_WAIT_SECONDS
+                    )
+                    throttle_ok = (time.time() - state.get("live_last_auto_switch_attempt", 0)) > 5
+
+                    if waited_long_enough and throttle_ok:
+                        state["live_last_auto_switch_attempt"] = time.time()
+                        old_asset = state.get("active_asset", "")
+                        old_is_otc = "_otc" in old_asset.lower()
+                        best_asset, best_payout = None, 0
+
+                        for candidate in ASSETS.keys():
+                            if ("_otc" in candidate.lower()) != old_is_otc:
+                                continue
+                            if candidate == old_asset:
+                                continue
+                            raw_c = (
+                                p_map.get(candidate) or
+                                p_map.get(candidate.lower()) or
+                                p_map.get(candidate.upper()) or
+                                p_map.get(candidate.replace("_otc", "")) or
+                                p_map.get(candidate.replace("_otc", "").lower()) or
+                                p_map.get(candidate.replace("_otc", "").upper())
+                            )
+                            if raw_c is None:
+                                continue
+                            try:
+                                cand_payout = int(float(raw_c))
+                            except (TypeError, ValueError):
+                                continue
+                            if cand_payout >= target_threshold and cand_payout > best_payout:
+                                best_asset, best_payout = candidate, cand_payout
+
+                        if best_asset:
+                            logging.info(
+                                f"🔀 LIVE AUTO-SWITCH: {old_asset} ({ws_payout}%) -> {best_asset} ({best_payout}%) "
+                                f"[websocket only, no DOM]"
+                            )
+                            state["active_asset"] = best_asset
+                            state.get("bar_tracker", {}).pop(best_asset, None)
+                            state.get("last_processed_bar", {}).pop(best_asset, None)
+                            state["last_bar_time"] = 0
+                            state["is_paused"] = False
+                            state["live_low_payout_since"] = 0
+                            status_log.info(f"Switched asset: {old_asset} -> {best_asset} (low payout, live auto-switch)")
         except Exception as e:
             logging.error(f"❌ Error in payout calculation loop: {str(e)}")
             
@@ -1129,6 +1298,12 @@ async def place_new_order(asset, stake, direction, meta=None):
                 "consecutive_losses": int(state.get("consecutive_losses", 0)),
                 "known_before": known_before,
                 "meta": meta or {},
+                # Persisted (not just kept in memory) so that if the process
+                # restarts with this trade still in flight, run_startup_recovery()
+                # can fall back to a balance-delta check when the page lookup
+                # can't confirm the result — instead of being stuck with no way
+                # to tell WIN from LOSS and silently repeating the same stake.
+                "pre_trade_balance": state.get("pre_trade_balance"),
             }
             state["pending_trade"] = pending
             save_pending_trade(pending)
@@ -1524,6 +1699,15 @@ async def strategy_loop():
                                 # on top of one whose result was still missing. Anything that
                                 # did NOT result in a tracked trade releases it right away.
                                 if placed != "TRACKING":
+                                    # No real order ever reached PocketOption (refused,
+                                    # out of funds, a validation/exception error, etc.) —
+                                    # so the stake taken out above never actually left the
+                                    # account. Put it back, or the bot's own profit/step
+                                    # tracking silently drifts from reality: it would show
+                                    # a loss on the extension for a trade that never
+                                    # happened and never appears on PocketOption's own
+                                    # trade page at all.
+                                    state["daily_profit"] += stake
                                     state["is_trading"] = False
 
                 # Handle timeout blocks safely without force-breaking token alignments
@@ -1565,6 +1749,9 @@ async def handle_request(request):
             # proceed at all if it isn't clearly demo. No client is created,
             # no connection is attempted — this engine simply never accepts
             # a live session, full stop.
+            #
+            # (Briefly lifted on 2026-12-12 to confirm live-vs-demo payout
+            # consistency, as agreed — test passed, gate restored.)
             incoming_ssid = data.get('ssid', '')
             if not detect_demo_from_ssid(incoming_ssid):
                 logging.warning("🚫 LIVE SSID REJECTED: this engine only runs demo sessions.")
@@ -1588,6 +1775,33 @@ async def handle_request(request):
                 return web.json_response({
                     "status": "error",
                     "message": f"'{requested_tf}' isn't a valid timeframe — must be a positive number of seconds."
+                }, status=400)
+
+            # --- EXPIRY/ASSET VALIDATION ---
+            # Checked once, right here at sync, instead of discovering it the
+            # hard way on the first signal (PocketOption's own order library
+            # rejects it mid-trade, wasting a signal and logging a confusing
+            # Pydantic error instead of a clear reason).
+            # Two separate floors:
+            #   1. The order library's own Order model refuses any duration
+            #      under 3s (patched 2026-12-12 — see models.py — to match
+            #      PocketOption's real OTC floor; it used to hardcode 5s,
+            #      independent of this engine's own check below).
+            #   2. Real-market (non-OTC) pairs additionally require at least
+            #      60s (1 minute) — PocketOption doesn't offer anything
+            #      shorter for those on this account.
+            is_otc_asset = "_otc" in target_asset.lower()
+            if requested_duration < 3:
+                return web.json_response({
+                    "status": "error",
+                    "message": f"Invalid EXP: {requested_duration}s is below the 3s floor PocketOption's "
+                                f"order system enforces for every asset, OTC included."
+                }, status=400)
+            if not is_otc_asset and requested_duration < 60:
+                return web.json_response({
+                    "status": "error",
+                    "message": f"Invalid EXP for {target_asset}: real-market pairs need at least 60s (1 min). "
+                                f"You set {requested_duration}s — this only works on OTC assets."
                 }, status=400)
 
             status_log.info("Bot active")
@@ -1670,14 +1884,27 @@ async def handle_request(request):
                             return
                         state["client"] = client
                         state["last_stream_time"] = time.time()
+                    stream_ok = False
                     try:
                         await state["client"].subscribe_symbol_stream(
                             state["active_asset"], state["chart_tf"], on_live_tick
                         )
+                        stream_ok = True
                     except Exception as e:
                         logging.error(f"⚠️ Stream subscription failed: {e}")
-                    logging.info(f"✅ SYNC COMPLETE: Asset={state['active_asset']} | Payout={state['payout']}%")
-                    status_log.info("Connection successful")
+
+                    # Only report success when the price stream actually came up —
+                    # a caught subscribe failure above used to fall straight through
+                    # to these same two "success" lines regardless. The background
+                    # connection_monitor() will still notice a dead/stalled stream
+                    # on its own 40s check and trigger a real reconnect either way;
+                    # this just keeps the status line honest about what happened here.
+                    if stream_ok:
+                        logging.info(f"✅ SYNC COMPLETE: Asset={state['active_asset']} | Payout={state['payout']}%")
+                        status_log.info("Connection successful")
+                    else:
+                        logging.error(f"❌ SYNC: connected to PocketOption, but could not subscribe to {state['active_asset']}'s price stream. No live ticks will arrive until this recovers.")
+                        status_log.info("Connection lost")
                 except Exception as e:
                     logging.error(f"❌ Background Connection Error: {e}")
 
@@ -1769,6 +1996,8 @@ async def handle_request(request):
                 "is_running": state["is_running"],
                 "is_connected": is_successfully_synced, # UI turns green based on this
                 "is_paused": state.get("is_paused", False),
+                "manual_pause": state.get("manual_pause", False),  # So the content script knows not to bother proposing an auto-switch
+                "is_demo": state.get("is_demo", True),  # Confirmed live vs. demo websocket payout stays consistent; content script skips page-scraping on live
                 "payout": state.get("payout", 0),  # Instantly streams the single source of truth
                 "scraped_payout": 0, # Kept structural key placeholder intact for UI payload parity
                 "min_payout": state["min_payout"],
@@ -1835,6 +2064,70 @@ async def handle_request(request):
             return web.json_response({
                 "status": "ok",
                 "active_asset": new_asset,
+                "current_step": state.get("current_step", 0),
+                "current_stake": state.get("current_stake", 0),
+                "daily_profit": state.get("daily_profit", 0),
+            })
+
+        # --- 3b2. AUTO ASSET SWITCH (content script → engine) ---
+        # The content script scrapes PocketOption's own asset-list panel for
+        # every visible pair's live payout, restricted to whichever category
+        # (OTC or non-OTC) the session was originally synced on, and proposes
+        # the best one here whenever the bot is sitting auto-paused for low
+        # payout. Same effect as a manual SWITCH_ASSET (step/stake/profit are
+        # preserved, only the asset and its bar tracker change) plus it also
+        # clears the pause automatically — but, like AUTO_RESUME, it never
+        # overrides a genuine human PAUSE click (manual_pause).
+        if action == 'AUTO_SWITCH_ASSET':
+            if state.get("manual_pause", False):
+                return web.json_response({"status": "ok", "message": "Manually paused — ignored."})
+            if not state.get("is_paused", False):
+                return web.json_response({"status": "ok", "message": "Not paused — nothing to do."})
+
+            new_asset_raw = data.get("asset")
+            if not new_asset_raw:
+                return web.json_response({"status": "error", "message": "No asset provided."}, status=400)
+
+            new_asset = format_asset(new_asset_raw)
+            old_asset = state.get("active_asset")
+
+            if new_asset not in ASSETS and not ensure_asset_accepted(new_asset):
+                return web.json_response({
+                    "status": "error",
+                    "message": f"'{new_asset_raw}' is not a recognized asset."
+                }, status=400)
+
+            # Keep the OTC/non-OTC category pinned to what this session was
+            # originally synced on — the content script is responsible for
+            # only ever proposing same-category candidates, but this is
+            # checked again here too rather than trusting that blindly.
+            old_is_otc = "_otc" in str(old_asset).lower()
+            new_is_otc = "_otc" in str(new_asset).lower()
+            if old_is_otc != new_is_otc:
+                return web.json_response({
+                    "status": "error",
+                    "message": "Category mismatch (OTC vs non-OTC) — refusing to auto-switch across categories."
+                }, status=400)
+
+            if new_asset != old_asset:
+                state["active_asset"] = new_asset
+                state.get("bar_tracker", {}).pop(new_asset, None)
+                state.get("last_processed_bar", {}).pop(new_asset, None)
+                state["last_bar_time"] = 0
+                logging.info(
+                    f"🔀 AUTO ASSET SWITCH: {old_asset} → {new_asset} (payout-driven) "
+                    f"(Step {state.get('current_step', 0)} preserved, "
+                    f"Stake ${state.get('current_stake', 0):.2f} preserved, "
+                    f"Profit ${state.get('daily_profit', 0):.2f} preserved)"
+                )
+                status_log.info(f"Switched asset: {old_asset} -> {new_asset} (low payout)")
+
+            state["is_paused"] = False
+            status_log.info("Resumed: payout recovered")
+
+            return web.json_response({
+                "status": "ok",
+                "active_asset": state["active_asset"],
                 "current_step": state.get("current_step", 0),
                 "current_stake": state.get("current_stake", 0),
                 "daily_profit": state.get("daily_profit", 0),
@@ -1907,6 +2200,33 @@ async def handle_request(request):
         logging.error(f"❌ Backend Request Error: {e}")
         return web.json_response({"status": "error", "message": str(e)}, status=500)
 
+# ==============================================================================
+# LOCAL-ONLY NETWORK LOCK — this engine must never be reachable from another
+# machine. 127.0.0.1 ("localhost") never leaves the computer it runs on, so
+# this is the ONLY host it is ever allowed to bind to, permanently.
+#
+# This is a hard-coded guarantee, not a setting: it exists so that no future
+# edit, bad copy-paste, or someone else "helping" with the code could ever
+# accidentally change this to 0.0.0.0 (all interfaces) or a real IP and open
+# the control server up to the network without the change being impossible
+# to miss — the engine simply refuses to start instead of silently exposing
+# itself.
+# ==============================================================================
+LOCAL_ONLY_HOST = "127.0.0.1"
+ENGINE_PORT = 5005
+
+def _enforce_local_only_bind(host: str) -> str:
+    if host != "127.0.0.1":
+        # Deliberately fatal: a server that's supposed to be private has no
+        # safe way to "fall back" — refusing to start is the only correct move.
+        raise RuntimeError(
+            f"🔒 REFUSING TO START: this engine is only ever allowed to bind "
+            f"to 127.0.0.1 (this machine only). Got '{host}' instead, which "
+            f"would make it reachable from other devices. This is not "
+            f"configurable — fix the code, don't change this value."
+        )
+    return host
+
 async def main():
     app = web.Application()
     cors = aiohttp_cors.setup(app, defaults={"*": aiohttp_cors.ResourceOptions(allow_credentials=True, expose_headers="*", allow_headers="*")})
@@ -1916,10 +2236,11 @@ async def main():
     asyncio.create_task(payout_monitor())
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
-    await web.TCPSite(runner, '127.0.0.1', 5005).start()
-    
+    bind_host = _enforce_local_only_bind(LOCAL_ONLY_HOST)
+    await web.TCPSite(runner, bind_host, ENGINE_PORT).start()
+
     # FIXED: Replaced raw print with structured logging to keep text logs perfectly aligned
-    logging.info("🚀 Engine ONLINE on Port 5005")
+    logging.info(f"🚀 Engine ONLINE on Port {ENGINE_PORT} (127.0.0.1 only — not reachable from other devices)")
     await asyncio.Event().wait()
 
 if __name__ == "__main__":
