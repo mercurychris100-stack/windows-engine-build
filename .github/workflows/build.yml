@@ -1,4 +1,4 @@
-name: Build Windows + Mac Application
+name: Build Windows + Mac + Linux Application
 
 on:
   workflow_dispatch: {}   # only runs when YOU click "Run workflow" in the Actions tab — never automatically
@@ -118,3 +118,60 @@ jobs:
         with:
           name: engine-mac
           path: dist/engine_mac
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"   # reuses previously-downloaded Python packages instead of re-fetching them
+
+      - name: Cache Nuitka's own downloads (build cache)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/Nuitka
+          key: nuitka-linux-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            nuitka-linux-
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install nuitka
+
+      - name: Show Nuitka version
+        run: python -m nuitka --version
+
+      - name: Build engine_linux with Nuitka
+        run: >
+          python -m nuitka
+          --onefile
+          --standalone
+          --assume-yes-for-downloads
+          --include-package=pocketoptionapi_async
+          --include-package=aiohttp
+          --include-package=aiohttp_cors
+          --include-package=pandas
+          --include-package=numpy
+          --output-dir=dist
+          --output-filename=engine_linux
+          engine.py
+
+      - name: Make the binary executable and confirm it exists
+        run: |
+          chmod +x dist/engine_linux
+          if [ ! -f "dist/engine_linux" ]; then
+            echo "Build did not produce dist/engine_linux"
+            exit 1
+          fi
+          echo "Build succeeded: dist/engine_linux"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-linux
+          path: dist/engine_linux
