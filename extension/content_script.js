@@ -256,16 +256,6 @@ const initZigZagBot = () => {
     let payoutStableSeconds = 0;
     let lastComputedPayout = 0; // This cycle's final scraped-vs-websocket decision, sent to the engine on the NEXT poll
 
-    // Pinned once, at the moment SYNC is clicked, from whatever asset was
-    // typed in at that moment — true if it was an OTC pair, false if not.
-    // Auto-switching only ever proposes assets in this SAME category for
-    // the rest of the session, even after several switches, so an OTC
-    // session never drifts into non-OTC pairs or vice versa.
-    let syncedCategoryIsOtc = null;
-    let lastAutoSwitchAttempt = 0; // throttle — no point hammering this every poll tick
-    let payoutLowSince = 0; // 0 = currently fine; timestamp = been below minimum continuously since then
-    const AUTO_SWITCH_WAIT_MS = 5 * 60 * 1000; // give the original asset 5 minutes to recover before trying elsewhere
-
     // --- ASSET-LIST "JUST OPENED" SETTLE GUARD ---
     // Confirmed by live testing: PocketOption's own sidebar briefly shows a
     // stale/wrong payout number for an instant right when the list first
@@ -288,9 +278,7 @@ const initZigZagBot = () => {
             engineSyncedAlerted = false;
             payoutStableSeconds = 0;
             shownEngineAlerts.clear();
-            const startAsset = document.getElementById('manual_asset')?.value || '';
-            syncedCategoryIsOtc = startAsset.toUpperCase().includes('OTC');
-            console.log(`♻️ Sniper Alerts Reset for new session. Category pinned: ${syncedCategoryIsOtc ? 'OTC' : 'non-OTC'}`);
+            console.log(`♻️ Sniper Alerts Reset for new session.`);
         }
     });
 
@@ -318,14 +306,19 @@ const initZigZagBot = () => {
     };
 
     // Looks up one specific asset's payout straight from the sidebar list,
-    // by matching its display name (e.g. "AUD/CAD"). Only works while the
-    // sidebar panel is actually open in the DOM — confirmed via live
-    // testing that these row nodes aren't rendered while the panel is
-    // closed, so this returns nothing until selectAssetOnPage() (below)
-    // has opened it.
-    const scrapeSidebarPayoutFor = (base) => {
+    // by matching its display name (e.g. "AUD/CAD") AND its OTC/non-OTC
+    // category. Only works while the sidebar panel is actually open in the
+    // DOM — confirmed via live testing that these row nodes aren't rendered
+    // while the panel is closed, so this returns nothing until
+    // selectAssetOnPage() (below) has opened it.
+    // The isOtc check matters: a real pair and its OTC twin (e.g. "EUR/USD"
+    // and "EUR/USD OTC") both collapse to the same base name once " OTC" is
+    // stripped, so matching on name alone could silently pick up the WRONG
+    // one's payout (confirmed by live testing — EUR/USD was reading
+    // EUR/USD OTC's number).
+    const scrapeSidebarPayoutFor = (base, isOtc) => {
         if (!base) return 0;
-        const match = scrapeAssetList().find(c => c.label.toUpperCase().replace(' OTC', '') === base);
+        const match = scrapeAssetList().find(c => c.label.toUpperCase().replace(' OTC', '') === base && c.isOtc === !!isOtc);
         return match ? match.payout : 0;
     };
 
@@ -345,14 +338,20 @@ const initZigZagBot = () => {
     //      asset's chart — the <li> itself is not clickable.
     // Accepts either a raw bot symbol ("NZDUSD_otc") or an already
     // page-formatted label ("NZD/USD OTC").
-    // Toggles the sidebar closed again by clicking the same opener control.
-    // Only call this on a list that's actually open — clicking the opener
-    // when it's already closed would just open it instead (it's a toggle).
+    // Closes the sidebar if it's open. Only call this on a list that's
+    // actually open.
+    // Confirmed by live testing: re-clicking the "SYMBOL ▼" opener does NOT
+    // reliably close the list — in the real world the list closes via an
+    // outside-click listener, not by toggling the opener itself (a human
+    // closes it by "clicking anywhere on the page", not by clicking the
+    // opener a second time). So this simulates that outside click directly
+    // on <body> instead of re-clicking the opener.
     const closeAssetListIfOpen = () => {
         try {
             if (scrapeAssetList().length === 0) return; // already closed
-            const opener = document.querySelector('a.pair-number-wrap');
-            if (opener) opener.click();
+            document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+            document.body.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+            document.body.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
         } catch (e) {
             console.error('closeAssetListIfOpen failed:', e);
         }
@@ -576,11 +575,8 @@ const initZigZagBot = () => {
                 //   observed running lower on demo) — websocket is the
                 //   fallback only when neither page source found anything.
                 let wsPayload = Number(d.payout) || 0;
-                // Needed below regardless of demo/live (the auto-switch
-                // block further down references tradedBase too), so this
-                // stays outside the branch even though live doesn't use it
-                // for payout itself.
                 const tradedBase = symbolToDisplayName(currentAsset).toUpperCase().replace(' OTC', '');
+                const tradedIsOtc = currentAsset.toUpperCase().includes('OTC');
                 const openBase = getCurrentlyOpenAsset();
 
                 // Track the list's open/closed transition every tick, so a
@@ -599,7 +595,7 @@ const initZigZagBot = () => {
                     liveApiPayout = wsPayload;
                 } else {
                     const assetMatchesChart = openBase && (openBase === tradedBase);
-                    const sidebarPayout = sidebarSettled ? scrapeSidebarPayoutFor(tradedBase) : 0;
+                    const sidebarPayout = sidebarSettled ? scrapeSidebarPayoutFor(tradedBase, tradedIsOtc) : 0;
                     const chartScrapedPayout = (assetMatchesChart && scrapedPayout > 0) ? scrapedPayout : 0;
                     const pagePayout = Math.max(sidebarPayout, chartScrapedPayout);
 
@@ -652,16 +648,6 @@ const initZigZagBot = () => {
                     payoutStableSeconds++;
                 }
 
-                // --- How long has payout been continuously low? ---
-                // Reset the instant it recovers even briefly — this has to be
-                // a clean, unbroken 10 minutes below minimum before auto-switch
-                // is allowed to even consider jumping elsewhere.
-                if (isBelowMinimum) {
-                    if (payoutLowSince === 0) payoutLowSince = Date.now();
-                } else {
-                    payoutLowSince = 0;
-                }
-
                 if (!d.is_running) {
                     modeEl.innerText = "OFFLINE";
                     modeEl.style.color = "#ff4d4d"; 
@@ -678,22 +664,15 @@ const initZigZagBot = () => {
                     
                     modeEl.innerText = reason;
                     modeEl.style.color = "#ffcc00";
-                    
+
                     if (isWaitingToStabilize) {
                         if (watchEl) watchEl.innerText = `CONFIRMING STABILITY (${10 - payoutStableSeconds}s)...`;
-                    } else if (isBelowMinimum && payoutLowSince > 0) {
-                        const remainMs = AUTO_SWITCH_WAIT_MS - (Date.now() - payoutLowSince);
-                        if (remainMs > 0) {
-                            const remainMin = Math.floor(remainMs / 60000);
-                            const remainSec = Math.floor((remainMs % 60000) / 1000);
-                            if (watchEl) watchEl.innerText = `LOW PAYOUT — AUTO-SWITCH IN ${remainMin}:${String(remainSec).padStart(2, '0')}`;
-                        } else {
-                            if (watchEl) watchEl.innerText = `LOW PAYOUT — LOOKING FOR BETTER ASSET...`;
-                        }
+                    } else if (isBelowMinimum) {
+                        if (watchEl) watchEl.innerText = `LOW PAYOUT — WAITING FOR RECOVERY...`;
                     } else {
                         if (watchEl) watchEl.innerText = `READY (STAKE: $${nextStake})`;
                     }
-                    
+
                     if (isBelowMinimum) {
                         if (minIn) { minIn.style.background = "#ffcc00"; minIn.style.color = "black"; }
                         // Distinct action from a real human PAUSE click — this
@@ -704,85 +683,6 @@ const initZigZagBot = () => {
                         // blocked AUTO_RESUME from ever clearing it later,
                         // even once payout genuinely recovered.
                         if (!d.is_paused && !payoutAlerted) fetch(API_URL, { method: "POST", body: JSON.stringify({action: 'AUTO_PAUSE'}) });
-
-                        // --- AUTO ASSET SWITCH ---
-                        // Gives the ORIGINAL asset a full 10 minutes of being
-                        // continuously below minimum before even considering
-                        // jumping elsewhere — a brief dip doesn't trigger this,
-                        // only a payout that genuinely isn't coming back soon.
-                        // Once that 10-minute mark passes, look at every other
-                        // pair in the SAME category (pinned at sync time — OTC
-                        // stays OTC, non-OTC stays non-OTC) and jump to whichever
-                        // one already has an acceptable payout right now.
-                        // Throttled to once every 5s after that so this doesn't
-                        // hammer the engine every single 1s poll while nothing
-                        // better exists yet. Silently does nothing if manually
-                        // paused (engine double-checks this too) or if the
-                        // page's asset-list panel isn't open/visible to scrape.
-                        // Demo-only for now — on live we trust the websocket
-                        // payout directly and haven't built a live-safe way
-                        // to scan other assets without DOM-scraping yet.
-                        const nowTs = Date.now();
-                        const waitedLongEnough = payoutLowSince > 0 && (nowTs - payoutLowSince) >= AUTO_SWITCH_WAIT_MS;
-                        if (d.is_demo !== false && waitedLongEnough && !d.manual_pause && syncedCategoryIsOtc !== null && (nowTs - lastAutoSwitchAttempt) > 5000) {
-                            lastAutoSwitchAttempt = nowTs;
-
-                            // The list has to actually be OPENED before there's
-                            // anything in scrapeAssetList() to scan at all — this
-                            // was the bug: candidates were only ever read from
-                            // whatever happened to already be in the DOM, which
-                            // is normally nothing (closed), so this silently
-                            // never found anything and got permanently stuck.
-                            let weOpenedItForScan = false;
-                            if (scrapeAssetList().length === 0) {
-                                const opener = document.querySelector('a.pair-number-wrap');
-                                if (opener) {
-                                    opener.click();
-                                    weOpenedItForScan = true;
-                                    // Same settle wait as the payout guard above —
-                                    // the page's own numbers lag right after opening.
-                                    await new Promise(r => setTimeout(r, LIST_SETTLE_MS));
-                                }
-                            }
-
-                            const candidates = scrapeAssetList()
-                                .filter(c => c.isOtc === syncedCategoryIsOtc)
-                                .filter(c => c.payout >= minP)
-                                .filter(c => c.label.toUpperCase().replace(' OTC', '') !== tradedBase)
-                                .sort((a, b) => b.payout - a.payout);
-
-                            if (candidates.length > 0) {
-                                const best = candidates[0];
-                                console.log(`🔀 Proposing auto-switch: ${tradedBase} (${liveApiPayout}%) -> ${best.label} (${best.payout}%)`);
-                                try {
-                                    const resp = await (await fetch(API_URL, { method: "POST", body: JSON.stringify({ action: 'AUTO_SWITCH_ASSET', asset: best.label }) })).json();
-                                    // Keep the panel's own asset box in sync so
-                                    // the next poll's tradedBase/currentAsset
-                                    // reflect what the engine actually switched
-                                    // to, instead of going stale.
-                                    if (resp && resp.status === 'ok' && resp.active_asset) {
-                                        const manualIn = document.getElementById('manual_asset');
-                                        if (manualIn) manualIn.value = best.label;
-                                        // Click-select the new asset on the page —
-                                        // the list is already open from the scan
-                                        // above, so this just picks the row; it
-                                        // won't try to close it (weOpenedIt is its
-                                        // own local flag, not ours), so our own
-                                        // close below still runs either way.
-                                        await selectAssetOnPage(best.label);
-                                    }
-                                } catch (e) {
-                                    console.error('Auto-switch request failed:', e);
-                                }
-                            } else {
-                                console.log(`🔀 Auto-switch scan found no better ${syncedCategoryIsOtc ? 'OTC' : 'non-OTC'} asset >= ${minP}% right now.`);
-                            }
-
-                            // Always close what we opened for scanning, whether
-                            // or not a candidate was found — otherwise the panel
-                            // is left sitting open over the BUY/SELL buttons.
-                            if (weOpenedItForScan) closeAssetListIfOpen();
-                        }
                     }
                 }
                 else {
