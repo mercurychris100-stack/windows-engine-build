@@ -389,11 +389,35 @@ def _save_trial_start(server_time: float):
     _write_trial_file(_trial_shadow_path(), server_time)
 
 
+OWNER_BYPASS_PATH = "owner.key"
+OWNER_BYPASS_SECRET = "zz-sniper-owner-dan-2026"  # never ship a file containing this to a customer
+
+
+def _owner_bypass_active() -> bool:
+    """Lets the actual developer skip the trial lock entirely on their own
+    machine, without weakening it for anyone else. It only works if a local
+    file named owner.key exists next to the exe AND its contents match
+    OWNER_BYPASS_SECRET exactly — an empty or wrong file does nothing, so a
+    stray file left behind by accident can't silently bypass the lock.
+    Simply never include owner.key in anything built or handed to a
+    customer and the 72-hour trial applies to them exactly as before."""
+    try:
+        if os.path.exists(OWNER_BYPASS_PATH):
+            content = open(OWNER_BYPASS_PATH, "r", encoding="utf-8").read().strip()
+            return content == OWNER_BYPASS_SECRET
+    except Exception as e:
+        logging.debug(f"_owner_bypass_active failed: {e}")
+    return False
+
+
 def check_trial_expired(server_time: float) -> bool:
     """Call with PocketOption's current server time (from a live tick), not
     the PC clock. First call ever: records that moment as the trial start and
     returns False. Every call after that: returns True once more than
-    TRIAL_HOURS have passed on PocketOption's own clock since that start."""
+    TRIAL_HOURS have passed on PocketOption's own clock since that start.
+    Skipped entirely if _owner_bypass_active() — see above."""
+    if _owner_bypass_active():
+        return False
     start = _load_trial_start()
     if start == "TAMPERED":
         return True
@@ -804,11 +828,25 @@ async def resubscribe_active_asset(client):
         try:
             await client.subscribe_symbol_stream(active_asset, chart_tf, on_live_tick)
             logging.info(f"📡 AUTO-RESUBSCRIBED: {active_asset} ({chart_tf}s) after reconnect (attempt {attempt}).")
-            return
+            break
         except Exception as sub_err:
             logging.error(f"⚠️ Auto-resubscribe attempt {attempt} failed: {sub_err}")
             if attempt < 2:
                 await asyncio.sleep(2.0)
+
+    # Shadow correlation companions (real pairs only) — same resilience
+    # treatment as the primary asset above, just purely for logging. An
+    # asset can have several companions now, so each gets its own retry.
+    for companion_asset, _rel in get_correlation_companions(active_asset):
+        for attempt in range(1, 3):
+            try:
+                await client.subscribe_symbol_stream(companion_asset, chart_tf, on_live_tick)
+                logging.info(f"📡 SHADOW CORR AUTO-RESUBSCRIBED: {companion_asset} ({chart_tf}s) after reconnect (attempt {attempt}).")
+                break
+            except Exception as sub_err:
+                logging.error(f"⚠️ Shadow correlation auto-resubscribe attempt {attempt} failed for {companion_asset}: {sub_err}")
+                if attempt < 2:
+                    await asyncio.sleep(2.0)
 
 
 async def rebuild_connection():
@@ -1063,6 +1101,30 @@ def on_live_tick(data):
             # the new one.
             if current is not None:
                 tf_state["closed"].append(current)
+
+                # Continuous correlation watch — only for the asset
+                # actually being traded right now (not its companions,
+                # which also flow through this same callback), and only
+                # when it has configured companions at all. See
+                # log_correlation_watch() for why this logs every bar
+                # close instead of only at trade-signal moments.
+                if asset_name == state.get("active_asset"):
+                    watch_companions = get_correlation_companions(asset_name)
+                    if watch_companions:
+                        bar_bullish = current["close"] > current["open"]
+                        bar_bearish = current["close"] < current["open"]
+                        if bar_bullish or bar_bearish:  # skip perfectly flat bars
+                            primary_direction = "call" if bar_bullish else "put"
+                            watch_result = check_correlation_agreements(watch_companions, primary_direction)
+                            log_correlation_watch({
+                                "timestamp": tick_time,
+                                "primary_asset": asset_name,
+                                "bar_open": current["open"], "bar_high": current["high"],
+                                "bar_low": current["low"], "bar_close": current["close"],
+                                "primary_bar_direction": primary_direction,
+                                **watch_result,
+                            })
+
             tf_state["current"] = {
                 "start": bucket_start,
                 "open": price, "high": price, "low": price, "close": price,
@@ -1112,6 +1174,163 @@ def check_bar_pattern(asset_name):
     return None, bar0["start"]
 
 
+# --- SHADOW MULTI-PAIR CORRELATION CHECK (added 2026-12-14) ---
+# Real pairs only, per explicit instruction — not applied to OTC assets,
+# since PocketOption's OTC feed isn't confirmed to preserve real interbank
+# correlation relationships the way these real-market pairs do (a direct
+# test on the Dec 11 real-pair candle data showed EURUSD/GBPUSD at +0.83
+# correlation and EURUSD/USDCHF at -0.52, in the expected directions, but
+# on too short a sample to trust outright — hence shadow-logging this
+# instead of gating trades on it yet).
+#
+# Each primary asset maps to a LIST of (companion_asset, relationship)
+# pairs — every real pair here can be checked against MORE THAN ONE
+# companion at once (e.g. EURUSD against both GBPUSD and USDCHF
+# simultaneously), not just a single best one.
+#
+# Relationships marked "(measured)" were checked directly against real
+# Dec 11 candle data; everything else is standard FX market structure,
+# not yet independently verified on this broker's own feed — exactly
+# why this whole feature stays shadow-logged rather than gating trades.
+CORRELATION_PAIRS = {
+    "EURUSD": [
+        ("GBPUSD", "positive"),   # measured: +0.83
+        ("USDCHF", "negative"),  # measured: -0.52
+        ("USDCAD", "negative"),
+        ("XAUUSD", "positive"),
+    ],
+    "GBPUSD": [
+        ("EURUSD", "positive"),
+        ("AUDUSD", "positive"),
+    ],
+    "USDCHF": [
+        ("EURUSD", "negative"),
+        ("USDJPY", "positive"),
+    ],
+    "USDJPY": [
+        ("USDCHF", "positive"),
+    ],
+    "AUDUSD": [
+        ("NZDUSD", "positive"),
+        ("USDCAD", "negative"),  # measured: -0.61
+        ("GBPUSD", "positive"),
+    ],
+    "NZDUSD": [
+        ("AUDUSD", "positive"),
+    ],
+    "USDCAD": [
+        ("AUDUSD", "negative"),
+        ("EURUSD", "negative"),
+        ("USCrude", "negative"),
+        ("UKBrent", "negative"),
+    ],
+    "XAUUSD": [
+        ("EURUSD", "positive"),
+    ],
+    "USCrude": [
+        ("USDCAD", "negative"),
+    ],
+    "UKBrent": [
+        ("USDCAD", "negative"),
+    ],
+}
+
+
+def get_correlation_companions(asset_name):
+    """Returns a list of (companion_asset, relationship) tuples for a real
+    pair with known companions, or [] for anything else (OTC assets
+    included — looked up by exact key, and no OTC asset is a key in
+    CORRELATION_PAIRS)."""
+    if "_otc" in str(asset_name).lower():
+        return []
+    return CORRELATION_PAIRS.get(asset_name, [])
+
+
+def check_correlation_agreements(companions, primary_signal):
+    """
+    Shadow check only — never blocks a trade. Runs the same per-companion
+    check as before, but now across EVERY companion configured for this
+    asset at once (e.g. EURUSD checked against GBPUSD AND USDCHF
+    simultaneously), then rolls them up into one overall verdict.
+
+    Per companion, looks at up to the last 3 CLOSED bars already being
+    tracked for it (populated by on_live_tick() the same way the primary
+    asset's own bars are, once the engine is also subscribed to that
+    companion's stream) and checks how many agree with what its
+    relationship predicts given the primary's own signal direction:
+      - positive relationship: companion should move the SAME way
+        (call -> expect companion bar bullish, put -> expect bearish)
+      - negative relationship: companion should move the OPPOSITE way
+        (call -> expect companion bar bearish, put -> expect bullish)
+    A bar counts as "agreeing" by its own close-vs-open direction. Flat
+    bars (close == open) don't count either way. A companion needs at
+    least 2 closed bars to get a verdict at all; fewer than that counts
+    as "insufficient_data" for that one companion and is left out of the
+    overall tally entirely (not counted as agree OR disagree).
+
+    Returns a dict ready to merge into trade_meta:
+      - corr_details: human-readable summary of every companion checked,
+        e.g. "GBPUSD+:agree(3/3)|USDCHF-:disagree(1/3)|XAUUSD+:insufficient_data"
+      - corr_total_checked: how many companions actually produced a
+        usable agree/disagree verdict (insufficient_data excluded)
+      - corr_total_agree: how many of those agreed
+      - corr_overall_verdict: "agree" if more than half of the usable
+        companions agreed, "disagree" otherwise, "insufficient_data" if
+        none produced a usable verdict (including when this asset has no
+        configured companions at all).
+    """
+    result = {
+        "corr_details": "",
+        "corr_total_checked": 0,
+        "corr_total_agree": 0,
+        "corr_overall_verdict": "insufficient_data",
+    }
+    if not companions:
+        return result
+
+    detail_parts = []
+    total_checked = 0
+    total_agree = 0
+
+    for companion_asset, relationship in companions:
+        sign = "+" if relationship == "positive" else "-"
+        tf_state = state.get("bar_tracker", {}).get(companion_asset)
+        closed_bars = list(tf_state["closed"])[-3:] if (tf_state and tf_state.get("closed")) else []
+
+        if len(closed_bars) < 2:
+            detail_parts.append(f"{companion_asset}{sign}:insufficient_data")
+            continue
+
+        expect_bullish = (
+            (relationship == "positive" and primary_signal == "call")
+            or (relationship == "negative" and primary_signal == "put")
+        )
+
+        agree_count = 0
+        for bar in closed_bars:
+            bar_bullish = bar["close"] > bar["open"]
+            bar_bearish = bar["close"] < bar["open"]
+            if expect_bullish and bar_bullish:
+                agree_count += 1
+            elif not expect_bullish and bar_bearish:
+                agree_count += 1
+
+        # Matches the proposal's own rule: "at least 2 of the last 3" agree.
+        verdict = "agree" if agree_count >= 2 else "disagree"
+        detail_parts.append(f"{companion_asset}{sign}:{verdict}({agree_count}/{len(closed_bars)})")
+        total_checked += 1
+        if verdict == "agree":
+            total_agree += 1
+
+    result["corr_details"] = "|".join(detail_parts)
+    result["corr_total_checked"] = total_checked
+    result["corr_total_agree"] = total_agree
+    if total_checked == 0:
+        result["corr_overall_verdict"] = "insufficient_data"
+    else:
+        result["corr_overall_verdict"] = "agree" if total_agree * 2 > total_checked else "disagree"
+    return result
+
 
 SIGNAL_LOG_PATH = "signal_log.csv"
 _SIGNAL_LOG_FIELDS = [
@@ -1119,6 +1338,15 @@ _SIGNAL_LOG_FIELDS = [
     "outcome", "net_profit", "step",
     "bar0_open", "bar0_high", "bar0_low", "bar0_close",
     "bar1_open", "bar1_high", "bar1_low", "bar1_close",
+    # --- SHADOW MULTI-PAIR CORRELATION LOGGING (added 2026-12-14) ---
+    # Pure logging, never gates a trade. Records what a correlation-based
+    # confirmation filter WOULD have said at the moment each real signal
+    # fired, so we can measure afterward (same way the bar-pattern lead
+    # and the hour-of-day lead were measured) whether it actually would
+    # have helped before ever letting it block a real trade. Real pairs
+    # only for now, per explicit instruction — OTC pricing isn't confirmed
+    # to preserve real interbank correlation relationships.
+    "corr_details", "corr_total_checked", "corr_total_agree", "corr_overall_verdict",
 ]
 
 
@@ -1140,6 +1368,38 @@ def log_trade_csv(row: dict):
             writer.writerow({k: row.get(k, "") for k in _SIGNAL_LOG_FIELDS})
     except Exception as e:
         logging.debug(f"log_trade_csv failed: {e}")
+
+
+# --- CONTINUOUS CORRELATION WATCH LOG (added 2026-12-14) ---
+# signal_log.csv only gets a correlation verdict at the rare moments a
+# real trade actually fires. But the engine is already building a fresh
+# bar for the primary asset AND its companions every single minute,
+# trade or not — this captures that every time, independent of whether
+# any trade happened, so the correlation PREMISE itself (does it hold at
+# all) can be checked fast with dozens of data points per hour instead
+# of waiting on sparse trade signals. Whether it predicts wins still
+# needs real trade outcomes (that's what signal_log.csv is for) — this
+# file answers the separate, faster question first.
+CORR_WATCH_LOG_PATH = "correlation_watch.csv"
+_CORR_WATCH_FIELDS = [
+    "timestamp", "primary_asset", "bar_open", "bar_high", "bar_low", "bar_close",
+    "primary_bar_direction", "corr_details", "corr_total_checked",
+    "corr_total_agree", "corr_overall_verdict",
+]
+
+
+def log_correlation_watch(row: dict):
+    """One row per CLOSED bar of a correlation-tracked primary asset —
+    see on_live_tick's bar-close branch for where this gets called."""
+    try:
+        file_exists = os.path.exists(CORR_WATCH_LOG_PATH)
+        with open(CORR_WATCH_LOG_PATH, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=_CORR_WATCH_FIELDS)
+            if not file_exists:
+                writer.writeheader()
+            writer.writerow({k: row.get(k, "") for k in _CORR_WATCH_FIELDS})
+    except Exception as e:
+        logging.debug(f"log_correlation_watch failed: {e}")
 
 
 def ensure_asset_accepted(asset):
@@ -1556,6 +1816,7 @@ async def strategy_loop():
     global state
     last_requested_asset = None
     last_requested_tf = None
+    last_requested_companions = set()  # Shadow correlation-check subscriptions — can be several at once now
     target_announced = False   # So "TARGET REACHED" is logged once, not every second
 
     while True:
@@ -1618,6 +1879,28 @@ async def strategy_loop():
                     except Exception as e:
                         logging.error(f"⚠️ Subscription Failed: {e}")
                         last_requested_asset = None  # Retry next loop
+
+                    # Shadow correlation companions — real pairs only (see
+                    # CORRELATION_PAIRS). An asset can now have SEVERAL
+                    # companions at once (e.g. EURUSD -> GBPUSD AND
+                    # USDCHF), so this diffs the needed set against what's
+                    # currently subscribed: unsubscribes whatever's no
+                    # longer needed, subscribes whatever's new. Purely for
+                    # logging — check_correlation_agreements() never
+                    # blocks a trade, it only annotates signal_log.csv.
+                    needed_companions = {c for c, _rel in get_correlation_companions(asset_str)}
+                    to_drop = last_requested_companions - needed_companions
+                    to_add = needed_companions - last_requested_companions
+                    try:
+                        for dropped in to_drop:
+                            state["client"].unsubscribe_symbol_stream(dropped, on_live_tick)
+                        for added in to_add:
+                            await state["client"].subscribe_symbol_stream(added, chart_tf, on_live_tick)
+                            logging.info(f"📡 SHADOW CORR SUBSCRIBED: {added} ({chart_tf}s bars) for {asset_str}")
+                        last_requested_companions = needed_companions
+                    except Exception as e:
+                        logging.error(f"⚠️ Shadow correlation subscription failed: {e}")
+                        last_requested_companions = set()  # Retry next loop
 
                     state["last_bar_time"] = 0
                     await asyncio.sleep(1.5)
@@ -1682,6 +1965,18 @@ async def strategy_loop():
 
                                 state["daily_profit"] -= stake
 
+                                # Shadow correlation check — logged only, never
+                                # gates this trade. See check_correlation_agreements().
+                                corr_companions = get_correlation_companions(asset_str)
+                                corr_result = check_correlation_agreements(corr_companions, signal)
+                                if corr_companions:
+                                    logging.info(
+                                        f"🔎 SHADOW CORR: {asset_str} {signal.upper()} -> "
+                                        f"{corr_result['corr_overall_verdict']} "
+                                        f"({corr_result['corr_total_agree']}/{corr_result['corr_total_checked']} companions agree) "
+                                        f"[{corr_result['corr_details']}]"
+                                    )
+
                                 trade_meta = {
                                     "asset": asset_str, "timeframe": chart_tf, "direction": signal,
                                     "step": state["current_step"],
@@ -1689,6 +1984,7 @@ async def strategy_loop():
                                     "bar0_low": bar0["low"],   "bar0_close": bar0["close"],
                                     "bar1_open": bar1["open"], "bar1_high": bar1["high"],
                                     "bar1_low": bar1["low"],   "bar1_close": bar1["close"],
+                                    **corr_result,
                                 }
 
                                 placed = await place_new_order(asset_str, stake, signal, meta=trade_meta)
