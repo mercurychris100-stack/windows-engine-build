@@ -1241,13 +1241,16 @@ CORRELATION_PAIRS = {
 
 
 def get_correlation_companions(asset_name):
-    """Returns a list of (companion_asset, relationship) tuples for a real
-    pair with known companions, or [] for anything else (OTC assets
-    included — looked up by exact key, and no OTC asset is a key in
-    CORRELATION_PAIRS)."""
-    if "_otc" in str(asset_name).lower():
-        return []
-    return CORRELATION_PAIRS.get(asset_name, [])
+    """
+    BUYER-TRIAL BUILD: always returns [] — the correlation feature is
+    fully disabled here, not just its logging. Every caller already
+    treats an empty companion list as "nothing to do" (no stream
+    subscriptions, no per-bar watch computation, signal-time check
+    short-circuits to insufficient_data at zero cost), so this one
+    change switches the whole feature off with no other edits needed.
+    See the full engine.py for the real implementation.
+    """
+    return []
 
 
 def check_correlation_agreements(companions, primary_signal):
@@ -1356,22 +1359,14 @@ _SIGNAL_LOG_FIELDS = [
 
 def log_trade_csv(row: dict):
     """
-    Append one resolved trade + the signal meta that triggered it to a
-    flat CSV, for backtesting/calibration (e.g. real win rate by regime,
-    by z-score bucket, signals-per-minute vs Z_THRESHOLD, etc).
-    One row per trade, written at resolution time in
-    background_order_watchdog -- not at signal time, so it always
-    reflects an actual placed trade with a known outcome.
+    BUYER-TRIAL BUILD: disabled on purpose. This research CSV is only
+    meant for the developer's own calibration data — buyer copies should
+    only ever produce bot_log.txt / bot_error.txt, nothing else. The
+    caller (background_order_watchdog) still calls this every resolved
+    trade exactly as before; it's just a no-op here instead of writing a
+    file. See the full engine.py for the real implementation.
     """
-    try:
-        file_exists = os.path.exists(SIGNAL_LOG_PATH)
-        with open(SIGNAL_LOG_PATH, "a", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=_SIGNAL_LOG_FIELDS)
-            if not file_exists:
-                writer.writeheader()
-            writer.writerow({k: row.get(k, "") for k in _SIGNAL_LOG_FIELDS})
-    except Exception as e:
-        logging.debug(f"log_trade_csv failed: {e}")
+    return
 
 
 # --- CONTINUOUS CORRELATION WATCH LOG (added 2026-12-14) ---
@@ -1393,17 +1388,13 @@ _CORR_WATCH_FIELDS = [
 
 
 def log_correlation_watch(row: dict):
-    """One row per CLOSED bar of a correlation-tracked primary asset —
-    see on_live_tick's bar-close branch for where this gets called."""
-    try:
-        file_exists = os.path.exists(CORR_WATCH_LOG_PATH)
-        with open(CORR_WATCH_LOG_PATH, "a", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=_CORR_WATCH_FIELDS)
-            if not file_exists:
-                writer.writeheader()
-            writer.writerow({k: row.get(k, "") for k in _CORR_WATCH_FIELDS})
-    except Exception as e:
-        logging.debug(f"log_correlation_watch failed: {e}")
+    """
+    BUYER-TRIAL BUILD: disabled on purpose, same reasoning as
+    log_trade_csv() above — no correlation_watch.csv on a buyer's
+    machine. The caller in on_live_tick's bar-close branch still calls
+    this every closed bar exactly as before; it's just a no-op here.
+    """
+    return
 
 
 def ensure_asset_accepted(asset):
