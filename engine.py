@@ -141,8 +141,12 @@ logging.info("🚀 EXECUTIVE EXECUTABLE ENGINE ONLINE & IMMACULATELY FORMATTED."
 state = {
     "client": None, 
     "is_running": True,           # FIXED: Set to True so UI shows READY instead of BOT STOPPED
-    "is_paused": False, 
+    "is_paused": False,
     "manual_pause": False,        # Set by UI PAUSE button — never overridden by auto logic
+    "ever_connected": False,      # True once this SYNC session has connected at least once —
+                                   # lets the content script tell "never synced yet" apart from
+                                   # "was connected, just lost it" (a real network drop), since
+                                   # is_connected alone looks identical in both cases.
     "multipliers": [1.0] * 10,    # Updated to 10 slots to match UI boxes
     "base_amount": 1.0, 
     "current_stake": 1.0, 
@@ -1352,22 +1356,14 @@ _SIGNAL_LOG_FIELDS = [
 
 def log_trade_csv(row: dict):
     """
-    Append one resolved trade + the signal meta that triggered it to a
-    flat CSV, for backtesting/calibration (e.g. real win rate by regime,
-    by z-score bucket, signals-per-minute vs Z_THRESHOLD, etc).
-    One row per trade, written at resolution time in
-    background_order_watchdog -- not at signal time, so it always
-    reflects an actual placed trade with a known outcome.
+    BUYER-TRIAL BUILD: disabled on purpose. This research CSV is only
+    meant for the developer's own calibration data — buyer copies should
+    only ever produce bot_log.txt / bot_error.txt, nothing else. The
+    caller (background_order_watchdog) still calls this every resolved
+    trade exactly as before; it's just a no-op here instead of writing a
+    file. See the full engine.py for the real implementation.
     """
-    try:
-        file_exists = os.path.exists(SIGNAL_LOG_PATH)
-        with open(SIGNAL_LOG_PATH, "a", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=_SIGNAL_LOG_FIELDS)
-            if not file_exists:
-                writer.writeheader()
-            writer.writerow({k: row.get(k, "") for k in _SIGNAL_LOG_FIELDS})
-    except Exception as e:
-        logging.debug(f"log_trade_csv failed: {e}")
+    return
 
 
 # --- CONTINUOUS CORRELATION WATCH LOG (added 2026-12-14) ---
@@ -1389,17 +1385,13 @@ _CORR_WATCH_FIELDS = [
 
 
 def log_correlation_watch(row: dict):
-    """One row per CLOSED bar of a correlation-tracked primary asset —
-    see on_live_tick's bar-close branch for where this gets called."""
-    try:
-        file_exists = os.path.exists(CORR_WATCH_LOG_PATH)
-        with open(CORR_WATCH_LOG_PATH, "a", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=_CORR_WATCH_FIELDS)
-            if not file_exists:
-                writer.writeheader()
-            writer.writerow({k: row.get(k, "") for k in _CORR_WATCH_FIELDS})
-    except Exception as e:
-        logging.debug(f"log_correlation_watch failed: {e}")
+    """
+    BUYER-TRIAL BUILD: disabled on purpose, same reasoning as
+    log_trade_csv() above — no correlation_watch.csv on a buyer's
+    machine. The caller in on_live_tick's bar-close branch still calls
+    this every closed bar exactly as before; it's just a no-op here.
+    """
+    return
 
 
 def ensure_asset_accepted(asset):
@@ -2111,9 +2103,11 @@ async def handle_request(request):
                 "min_payout": new_min, 
                 "funds_to_risk": float(data.get('funds_to_risk', 400.0)),
                 "ssid": data.get('ssid'),
-                "is_running": True, 
-                "is_paused": False, 
+                "is_running": True,
+                "is_paused": False,
                 "manual_pause": False,
+                "ever_connected": False,  # Fresh session — "AWAITING SYNC..." is accurate again
+                                           # until the first real connection comes up.
                 "current_step": 0,
                 "payout": 100,  # Let payout_monitor() take over immediately after WebSocket connects
                 "alerts": []
@@ -2262,6 +2256,9 @@ async def handle_request(request):
             is_successfully_synced = False
             if state.get("client") and state["client"].is_connected:
                 is_successfully_synced = True
+                state["ever_connected"] = True  # Once true for this session, stays true until
+                                                 # the next SYNC — lets the UI tell a genuine
+                                                 # network drop apart from not-yet-synced.
                 # --- SINGLE SOURCE OF TRUTH INJECTION ---
                 # Payout lookup code block has been cleanly stripped out of here.
                 # This worker reads straight from the global state tracking memory map
@@ -2291,6 +2288,11 @@ async def handle_request(request):
                 "current_step": state.get("current_step", 0),
                 "is_running": state["is_running"],
                 "is_connected": is_successfully_synced, # UI turns green based on this
+                "ever_connected": state.get("ever_connected", False),  # Tells the content script
+                                                                        # whether a lost connection
+                                                                        # right now is a genuine
+                                                                        # network drop (True) or
+                                                                        # just not-yet-synced (False)
                 "is_paused": state.get("is_paused", False),
                 "manual_pause": state.get("manual_pause", False),  # So the content script knows not to bother proposing an auto-switch
                 "is_demo": state.get("is_demo", True),  # Confirmed live vs. demo websocket payout stays consistent; content script skips page-scraping on live
