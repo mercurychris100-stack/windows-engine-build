@@ -654,9 +654,19 @@ const initZigZagBot = () => {
                     if (watchEl) watchEl.innerText = "BOT STOPPED";
                 } 
                 else if (!d.is_connected) {
-                    modeEl.innerText = "READY";
-                    modeEl.style.color = "#ffcc00";
-                    if (watchEl) watchEl.innerText = "AWAITING SYNC..."; 
+                    // is_connected alone looks the same whether this session has
+                    // never synced yet OR it WAS connected and just lost the
+                    // connection (real network drop). d.ever_connected (set
+                    // server-side, survives a page reload) tells the two apart.
+                    if (d.ever_connected) {
+                        modeEl.innerText = "RECONNECTING";
+                        modeEl.style.color = "#ff4d4d";
+                        if (watchEl) watchEl.innerText = "CONNECTION LOST — RECONNECTING...";
+                    } else {
+                        modeEl.innerText = "READY";
+                        modeEl.style.color = "#ffcc00";
+                        if (watchEl) watchEl.innerText = "AWAITING SYNC...";
+                    }
                 }
                 else if (d.is_paused || isBelowMinimum) {
                     let isWaitingToStabilize = (!isBelowMinimum && d.is_paused && payoutStableSeconds < 10);
