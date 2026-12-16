@@ -393,35 +393,23 @@ def _save_trial_start(server_time: float):
     _write_trial_file(_trial_shadow_path(), server_time)
 
 
-OWNER_BYPASS_PATH = "owner.key"
-OWNER_BYPASS_SECRET = "zz-sniper-owner-dan-2026"  # never ship a file containing this to a customer
-
-
-def _owner_bypass_active() -> bool:
-    """Lets the actual developer skip the trial lock entirely on their own
-    machine, without weakening it for anyone else. It only works if a local
-    file named owner.key exists next to the exe AND its contents match
-    OWNER_BYPASS_SECRET exactly — an empty or wrong file does nothing, so a
-    stray file left behind by accident can't silently bypass the lock.
-    Simply never include owner.key in anything built or handed to a
-    customer and the 72-hour trial applies to them exactly as before."""
-    try:
-        if os.path.exists(OWNER_BYPASS_PATH):
-            content = open(OWNER_BYPASS_PATH, "r", encoding="utf-8").read().strip()
-            return content == OWNER_BYPASS_SECRET
-    except Exception as e:
-        logging.debug(f"_owner_bypass_active failed: {e}")
-    return False
-
-
 def check_trial_expired(server_time: float) -> bool:
-    """Call with PocketOption's current server time (from a live tick), not
-    the PC clock. First call ever: records that moment as the trial start and
-    returns False. Every call after that: returns True once more than
+    """
+    BUYER-TRIAL BUILD: the owner-bypass mechanism (owner.key /
+    OWNER_BYPASS_SECRET) has been removed entirely from this file on
+    purpose — not just left unused. A buyer binary has no legitimate
+    reason to ever contain that secret: a hardcoded string sits in plain
+    text inside a compiled binary too (recoverable with a plain `strings`
+    scan, no decompiling needed), so leaving it in would let anyone who
+    has this exe grant themselves a permanent trial bypass. The real
+    owner-bypass code only exists in the full engine.py, which never
+    gets built into anything handed to a buyer.
+
+    Call with PocketOption's current server time (from a live tick), not
+    the PC clock. First call ever: records that moment as the trial start
+    and returns False. Every call after that: returns True once more than
     TRIAL_HOURS have passed on PocketOption's own clock since that start.
-    Skipped entirely if _owner_bypass_active() — see above."""
-    if _owner_bypass_active():
-        return False
+    """
     start = _load_trial_start()
     if start == "TAMPERED":
         return True
