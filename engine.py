@@ -1356,14 +1356,22 @@ _SIGNAL_LOG_FIELDS = [
 
 def log_trade_csv(row: dict):
     """
-    BUYER-TRIAL BUILD: disabled on purpose. This research CSV is only
-    meant for the developer's own calibration data — buyer copies should
-    only ever produce bot_log.txt / bot_error.txt, nothing else. The
-    caller (background_order_watchdog) still calls this every resolved
-    trade exactly as before; it's just a no-op here instead of writing a
-    file. See the full engine.py for the real implementation.
+    Append one resolved trade + the signal meta that triggered it to a
+    flat CSV, for backtesting/calibration (e.g. real win rate by regime,
+    by z-score bucket, signals-per-minute vs Z_THRESHOLD, etc).
+    One row per trade, written at resolution time in
+    background_order_watchdog -- not at signal time, so it always
+    reflects an actual placed trade with a known outcome.
     """
-    return
+    try:
+        file_exists = os.path.exists(SIGNAL_LOG_PATH)
+        with open(SIGNAL_LOG_PATH, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=_SIGNAL_LOG_FIELDS)
+            if not file_exists:
+                writer.writeheader()
+            writer.writerow({k: row.get(k, "") for k in _SIGNAL_LOG_FIELDS})
+    except Exception as e:
+        logging.debug(f"log_trade_csv failed: {e}")
 
 
 # --- CONTINUOUS CORRELATION WATCH LOG (added 2026-12-14) ---
@@ -1385,13 +1393,17 @@ _CORR_WATCH_FIELDS = [
 
 
 def log_correlation_watch(row: dict):
-    """
-    BUYER-TRIAL BUILD: disabled on purpose, same reasoning as
-    log_trade_csv() above — no correlation_watch.csv on a buyer's
-    machine. The caller in on_live_tick's bar-close branch still calls
-    this every closed bar exactly as before; it's just a no-op here.
-    """
-    return
+    """One row per CLOSED bar of a correlation-tracked primary asset —
+    see on_live_tick's bar-close branch for where this gets called."""
+    try:
+        file_exists = os.path.exists(CORR_WATCH_LOG_PATH)
+        with open(CORR_WATCH_LOG_PATH, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=_CORR_WATCH_FIELDS)
+            if not file_exists:
+                writer.writeheader()
+            writer.writerow({k: row.get(k, "") for k in _CORR_WATCH_FIELDS})
+    except Exception as e:
+        logging.debug(f"log_correlation_watch failed: {e}")
 
 
 def ensure_asset_accepted(asset):
