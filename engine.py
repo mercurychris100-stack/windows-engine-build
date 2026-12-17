@@ -304,7 +304,7 @@ def detect_demo_from_ssid(raw_ssid: str) -> bool:
 # mismatch (or either copy being tampered with) is treated as an already-
 # expired trial, not a clean slate.
 # ==============================================================================
-TRIAL_HOURS = 72
+TRIAL_HOURS = 24
 TRIAL_PATH = "trial.dat"
 TRIAL_SECRET = "zz-sniper-trial-2026"  # baked into this file, which PyArmor obfuscates before shipping
 
