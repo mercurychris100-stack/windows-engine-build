@@ -106,7 +106,7 @@ jobs:
           --include-package=numpy
           --output-dir=dist
           --output-filename=engine_mac_intel
-          engine_buyer_trial.py
+          engine.py
 
       - name: Make the binary executable and confirm it exists
         run: |
