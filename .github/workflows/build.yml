@@ -39,6 +39,7 @@ jobs:
           --standalone
           --assume-yes-for-downloads
           --windows-console-mode=disable
+          --windows-icon-from-ico=logo.ico
           --include-package=pocketoptionapi_async
           --include-package=aiohttp
           --include-package=aiohttp_cors
