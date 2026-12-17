@@ -1,0 +1,64 @@
+name: Build Windows Only
+
+on:
+  workflow_dispatch: {}   # only runs when YOU click "Run workflow" in the Actions tab — never automatically
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"   # reuses previously-downloaded Python packages instead of re-fetching them
+
+      - name: Cache Nuitka's own downloads (compiler, build cache)
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\Users\runneradmin\AppData\Local\Nuitka\Nuitka\Cache
+          key: nuitka-windows-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            nuitka-windows-
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install nuitka
+
+      - name: Show Nuitka version
+        run: python -m nuitka --version
+
+      - name: Build engine.exe with Nuitka
+        run: >
+          python -m nuitka
+          --onefile
+          --standalone
+          --assume-yes-for-downloads
+          --windows-console-mode=disable
+          --windows-icon-from-ico=logo.ico
+          --include-package=pocketoptionapi_async
+          --include-package=aiohttp
+          --include-package=aiohttp_cors
+          --include-package=pandas
+          --include-package=numpy
+          --output-dir=dist
+          --output-filename=engine.exe
+          engine_buyer_trial.py
+
+      - name: Confirm pocketoptionapi_async was actually compiled in
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist/engine.exe")) {
+            Write-Error "Build did not produce dist/engine.exe"
+            exit 1
+          }
+          Write-Host "Build succeeded: dist/engine.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-exe
+          path: dist/engine.exe
