@@ -36,9 +36,9 @@ jobs:
       - name: Build engine_mac_arm64 with Nuitka
         run: >
           python -m nuitka
-          --onefile
           --standalone
           --assume-yes-for-downloads
+          --macos-create-app-bundle
           --include-package=pocketoptionapi_async
           --include-package=aiohttp
           --include-package=aiohttp_cors
@@ -46,21 +46,21 @@ jobs:
           --include-package=numpy
           --output-dir=dist
           --output-filename=engine_mac_arm64
-          engine.py
+          engine_buyer_trial.py
 
       - name: Make the binary executable and confirm it exists
         run: |
-          chmod +x dist/engine_mac_arm64
-          if [ ! -f "dist/engine_mac_arm64" ]; then
-            echo "Build did not produce dist/engine_mac_arm64"
+          chmod +x "dist/engine_mac_arm64.app/Contents/MacOS/engine_mac_arm64"
+          if [ ! -d "dist/engine_mac_arm64.app" ]; then
+            echo "Build did not produce dist/engine_mac_arm64.app"
             exit 1
           fi
-          echo "Build succeeded: dist/engine_mac_arm64"
+          echo "Build succeeded: dist/engine_mac_arm64.app"
 
       - uses: actions/upload-artifact@v4
         with:
           name: engine-mac-arm64
-          path: dist/engine_mac_arm64
+          path: dist/engine_mac_arm64.app
 
   build-mac-intel:
     # Intel Macs. "macos-15-intel" is GitHub's x86_64 runner — arm64 binaries
@@ -96,9 +96,9 @@ jobs:
       - name: Build engine_mac_intel with Nuitka
         run: >
           python -m nuitka
-          --onefile
           --standalone
           --assume-yes-for-downloads
+          --macos-create-app-bundle
           --include-package=pocketoptionapi_async
           --include-package=aiohttp
           --include-package=aiohttp_cors
@@ -106,18 +106,18 @@ jobs:
           --include-package=numpy
           --output-dir=dist
           --output-filename=engine_mac_intel
-          engine.py
+          engine_buyer_trial.py
 
       - name: Make the binary executable and confirm it exists
         run: |
-          chmod +x dist/engine_mac_intel
-          if [ ! -f "dist/engine_mac_intel" ]; then
-            echo "Build did not produce dist/engine_mac_intel"
+          chmod +x "dist/engine_mac_intel.app/Contents/MacOS/engine_mac_intel"
+          if [ ! -d "dist/engine_mac_intel.app" ]; then
+            echo "Build did not produce dist/engine_mac_intel.app"
             exit 1
           fi
-          echo "Build succeeded: dist/engine_mac_intel"
+          echo "Build succeeded: dist/engine_mac_intel.app"
 
       - uses: actions/upload-artifact@v4
         with:
           name: engine-mac-intel
-          path: dist/engine_mac_intel
+          path: dist/engine_mac_intel.app
