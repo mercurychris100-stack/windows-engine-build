@@ -1,0 +1,123 @@
+name: Build Mac Only (ARM64 + Intel)
+
+on:
+  workflow_dispatch: {}   # only runs when YOU click "Run workflow" in the Actions tab — never automatically
+
+jobs:
+  build-mac-arm64:
+    # Apple Silicon (M1/M2/M3/M4) Macs. "macos-latest" is GitHub's arm64 runner.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"   # reuses previously-downloaded Python packages instead of re-fetching them
+
+      - name: Cache Nuitka's own downloads (build cache)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/Nuitka
+          key: nuitka-mac-arm64-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            nuitka-mac-arm64-
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install nuitka
+
+      - name: Show Nuitka version
+        run: python -m nuitka --version
+
+      - name: Build engine_mac_arm64 with Nuitka
+        run: >
+          python -m nuitka
+          --onefile
+          --standalone
+          --assume-yes-for-downloads
+          --include-package=pocketoptionapi_async
+          --include-package=aiohttp
+          --include-package=aiohttp_cors
+          --include-package=pandas
+          --include-package=numpy
+          --output-dir=dist
+          --output-filename=engine_mac_arm64
+          engine.py
+
+      - name: Make the binary executable and confirm it exists
+        run: |
+          chmod +x dist/engine_mac_arm64
+          if [ ! -f "dist/engine_mac_arm64" ]; then
+            echo "Build did not produce dist/engine_mac_arm64"
+            exit 1
+          fi
+          echo "Build succeeded: dist/engine_mac_arm64"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-mac-arm64
+          path: dist/engine_mac_arm64
+
+  build-mac-intel:
+    # Intel Macs. "macos-15-intel" is GitHub's x86_64 runner — arm64 binaries
+    # cannot run on these at all ("Bad CPU type in executable"), so this needs
+    # its own separate build rather than one binary covering both.
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Cache Nuitka's own downloads (build cache)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/Nuitka
+          key: nuitka-mac-intel-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            nuitka-mac-intel-
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install nuitka
+
+      - name: Show Nuitka version
+        run: python -m nuitka --version
+
+      - name: Build engine_mac_intel with Nuitka
+        run: >
+          python -m nuitka
+          --onefile
+          --standalone
+          --assume-yes-for-downloads
+          --include-package=pocketoptionapi_async
+          --include-package=aiohttp
+          --include-package=aiohttp_cors
+          --include-package=pandas
+          --include-package=numpy
+          --output-dir=dist
+          --output-filename=engine_mac_intel
+          engine.py
+
+      - name: Make the binary executable and confirm it exists
+        run: |
+          chmod +x dist/engine_mac_intel
+          if [ ! -f "dist/engine_mac_intel" ]; then
+            echo "Build did not produce dist/engine_mac_intel"
+            exit 1
+          fi
+          echo "Build succeeded: dist/engine_mac_intel"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-mac-intel
+          path: dist/engine_mac_intel
