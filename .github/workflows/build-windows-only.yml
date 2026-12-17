@@ -47,7 +47,7 @@ jobs:
           --include-package=numpy
           --output-dir=dist
           --output-filename=engine.exe
-          engine_buyer_trial.py
+          engine.py
 
       - name: Confirm pocketoptionapi_async was actually compiled in
         shell: pwsh
