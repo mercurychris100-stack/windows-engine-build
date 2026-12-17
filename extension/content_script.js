@@ -165,6 +165,9 @@ const initZigZagBot = () => {
         <button id="pause_btn" style="flex: 1; padding: 10px; background:#ffcc00; color:black; border:none; font-weight:bold; cursor:pointer; border-radius:5px; font-size: 10px; display:none;">PAUSE</button>
         <button id="stop" style="flex: 1; padding: 10px; background:#333; color:white; border:none; font-weight:bold; cursor:pointer; border-radius:5px; font-size: 10px;">STOP</button>
       </div>
+      <div id="extend_trial_wrap" style="text-align:center; margin-top:4px; display:none;">
+        <span id="extend_trial" style="font-size:9px; color:#ff4d4d; cursor:pointer; user-select:none; text-decoration:underline; font-weight:bold;">🔑 TRIAL EXPIRED — Extend</span>
+      </div>
     `;
 
     document.body.appendChild(botUI);
@@ -650,6 +653,15 @@ const initZigZagBot = () => {
                     alert("🏆 CONGRATULATIONS! Daily goal reached.");
                 }
 
+                // --- EXTEND TRIAL LINK: only visible once the trial has actually
+                // expired. Hidden again the moment a successful extension clears
+                // trial_expired server-side, and reappears automatically once
+                // that 24h block also runs out — no page reload needed either
+                // way, since this just follows the STATUS poll like everything
+                // else on the panel.
+                const extendWrap = document.getElementById('extend_trial_wrap');
+                if (extendWrap) extendWrap.style.display = d.trial_expired ? 'block' : 'none';
+
                 // --- ENGINE ALERTS: Display alerts from engine state on screen ---
                 if (d.alerts && Array.isArray(d.alerts) && d.alerts.length > 0) {
                     d.alerts.forEach(msg => {
@@ -906,7 +918,20 @@ const initZigZagBot = () => {
         // chart is genuinely loaded on it from the start. Harmless to do
         // on live too (just puts the right chart on screen); the engine's
         // own payout/auto-switch logic still only relies on this for demo.
-        await selectAssetOnPage(startAssetValue);
+        //
+        // The return value used to be ignored, so a typo'd/nonexistent asset
+        // (e.g. "EURUD" instead of "EURUSD") still sent SYNC through to the
+        // engine — the chart never actually switched, the engine happily
+        // accepted the asset string with no validation of its own, and the
+        // bot just sat at ACTIVE forever producing zero trades with no
+        // explanation anywhere. Checking it here and refusing to sync
+        // catches that at the door instead.
+        const assetFound = await selectAssetOnPage(startAssetValue);
+        if (!assetFound) {
+            alert(`Could not find "${startAssetValue}" in Pocket Option's asset list. Check the spelling ` +
+                  `(e.g. EURUSD for a real pair, EURUSD_otc for OTC) and make sure it's currently listed, then try again.`);
+            return;
+        }
         const payload = {
             action: 'SYNC',
             asset: startAssetValue,
@@ -940,6 +965,18 @@ const initZigZagBot = () => {
     };
 
     document.getElementById('stop').onclick = () => fetch(API_URL, {method: "POST", body: JSON.stringify({action: 'STOP'})});
+
+    document.getElementById('extend_trial').onclick = async () => {
+        const pw = prompt("Enter your extension password:");
+        if (!pw) return; // cancelled or left blank — do nothing
+        try {
+            const res = await fetch(API_URL, { method: "POST", body: JSON.stringify({ action: 'EXTEND_TRIAL', password: pw }) });
+            const reply = await res.json().catch(() => null);
+            alert(reply && reply.message ? reply.message : "No response from the bot. Is it running?");
+        } catch (e) {
+            alert("Could not reach the bot. Is it running?");
+        }
+    };
     document.getElementById('pause_btn').onclick = () => fetch(API_URL, {method: "POST", body: JSON.stringify({action: 'TOGGLE_PAUSE'})});
 
     document.getElementById('switch_asset_btn').onclick = async () => {
