@@ -304,12 +304,34 @@ def detect_demo_from_ssid(raw_ssid: str) -> bool:
 # mismatch (or either copy being tampered with) is treated as an already-
 # expired trial, not a clean slate.
 # ==============================================================================
-TRIAL_HOURS = 24
+TRIAL_HOURS = 72
 TRIAL_PATH = "trial.dat"
 TRIAL_SECRET = "zz-sniper-trial-2026"  # baked into this file, which PyArmor obfuscates before shipping
 
+# --- PASSWORD-BASED TRIAL EXTENSION (added 2026-12-18) ---
+# For Joe's build specifically: instead of needing an owner.key file placed
+# physically next to his exe (impossible to do remotely on someone else's
+# machine), he can click "EXTEND TRIAL" on the panel and type a password.
+# Each correct entry adds EXTENSION_HOURS to the trial's total allowed
+# window. Same caveat as every other hardcoded secret in this file: it sits
+# in plain text inside the compiled binary and is recoverable with a
+# `strings` scan — acceptable here only because this build goes to one
+# known, trusted person, not to the general buyer population (that build is
+# engine_buyer_trial.py, which has no such mechanism at all).
+EXTENSION_HOURS = 24
+EXTENSION_PASSWORD = "effective10"  # compared case-insensitively — see the EXTEND_TRIAL handler below
+
+
+def _trial_sig_v2(ts_str: str, ext_count: int) -> str:
+    import hashlib
+    return hashlib.sha256(f"{TRIAL_SECRET}:{ts_str}:{ext_count}".encode("utf-8")).hexdigest()
+
 
 def _trial_sig(ts_str: str) -> str:
+    """Original (v1) signature format — kept only so a trial.dat/shadow file
+    written before this extension feature existed still verifies correctly
+    instead of being treated as tampered. New files are never written in
+    this format; see _trial_sig_v2 above."""
     import hashlib
     return hashlib.sha256(f"{TRIAL_SECRET}:{ts_str}".encode("utf-8")).hexdigest()
 
@@ -334,15 +356,27 @@ def _trial_shadow_path():
 
 
 def _read_trial_file(path):
-    """Returns the signed server-time from ONE trial file: a float if valid,
+    """Returns (server_time, extension_count) from ONE trial file if valid,
     'TAMPERED' if the file exists but its signature doesn't match (corrupt,
-    hand-edited, or rolled back), or None if the file doesn't exist at all."""
+    hand-edited, or rolled back), or None if the file doesn't exist at all.
+    Understands both the original 2-field format (ts|sig, extension_count
+    implicitly 0) written before the extension feature existed, and the
+    current 3-field format (ts|ext_count|sig) written from now on — so a
+    file from an older build still verifies instead of reading as tampered."""
     try:
         if path and os.path.exists(path):
             raw = open(path, "r", encoding="utf-8").read().strip()
-            ts_str, sig = raw.split("|", 1)
-            if sig == _trial_sig(ts_str):
-                return float(ts_str)
+            parts = raw.split("|")
+            if len(parts) == 3:
+                ts_str, ext_str, sig = parts
+                if sig == _trial_sig_v2(ts_str, int(ext_str)):
+                    return (float(ts_str), int(ext_str))
+                return "TAMPERED"
+            elif len(parts) == 2:
+                ts_str, sig = parts
+                if sig == _trial_sig(ts_str):
+                    return (float(ts_str), 0)
+                return "TAMPERED"
             return "TAMPERED"
     except Exception as e:
         logging.debug(f"_read_trial_file({path}) failed: {e}")
@@ -350,23 +384,27 @@ def _read_trial_file(path):
     return None
 
 
-def _write_trial_file(path, server_time: float):
+def _write_trial_file(path, server_time: float, ext_count: int = 0):
     try:
         if not path:
             return
         ts_str = repr(float(server_time))
         with open(path, "w", encoding="utf-8") as f:
-            f.write(f"{ts_str}|{_trial_sig(ts_str)}")
+            f.write(f"{ts_str}|{ext_count}|{_trial_sig_v2(ts_str, ext_count)}")
     except Exception as e:
         logging.debug(f"_write_trial_file({path}) failed: {e}")
 
 
 def _load_trial_start():
     """Reads BOTH the visible trial.dat and the hidden shadow copy and
-    requires them to still agree. Either one missing or mismatched — after
-    the trial has already started once — is treated as tampering, not a free
-    reset: resetting the trial now means finding and deleting both copies
-    (one of which is deliberately not where anyone would expect it)."""
+    requires them to still agree (same server-time AND same extension
+    count). Either one missing or mismatched — after the trial has already
+    started once — is treated as tampering, not a free reset: resetting the
+    trial now means finding and deleting both copies (one of which is
+    deliberately not where anyone would expect it).
+
+    Returns (server_time, extension_count), 'TAMPERED', or None (never
+    started)."""
     shadow_path = _trial_shadow_path()
     primary = _read_trial_file(TRIAL_PATH)
     shadow = _read_trial_file(shadow_path)
@@ -382,41 +420,76 @@ def _load_trial_start():
         # deleted just one of the two. Exactly the case this guards against.
         return "TAMPERED"
 
-    if abs(primary - shadow) > 5:  # tiny slack for float round-tripping only
+    primary_ts, primary_ext = primary
+    shadow_ts, shadow_ext = shadow
+    if abs(primary_ts - shadow_ts) > 5:  # tiny slack for float round-tripping only
+        return "TAMPERED"
+    if primary_ext != shadow_ext:
         return "TAMPERED"
 
-    return primary
+    return (primary_ts, primary_ext)
 
 
-def _save_trial_start(server_time: float):
-    _write_trial_file(TRIAL_PATH, server_time)
-    _write_trial_file(_trial_shadow_path(), server_time)
+def _save_trial_start(server_time: float, ext_count: int = 0):
+    _write_trial_file(TRIAL_PATH, server_time, ext_count)
+    _write_trial_file(_trial_shadow_path(), server_time, ext_count)
+
+
+def grant_trial_extension() -> bool:
+    """Called from the EXTEND_TRIAL action once the submitted password has
+    already been checked against EXTENSION_PASSWORD. Adds one more
+    EXTENSION_HOURS block on top of whatever's already recorded. Returns
+    False (does nothing) if the trial record is missing (nothing to extend
+    yet — the trial only starts on the very first live tick) or already
+    flagged as tampered (an extension can't resurrect a tampered record;
+    that lock stays permanent, exactly as before)."""
+    current = _load_trial_start()
+    if current in (None, "TAMPERED"):
+        return False
+    ts, ext_count = current
+    _save_trial_start(ts, ext_count + 1)
+    return True
+
+
+OWNER_BYPASS_PATH = "owner.key"
+OWNER_BYPASS_SECRET = "zz-sniper-owner-dan-2026"  # never ship a file containing this to a customer
+
+
+def _owner_bypass_active() -> bool:
+    """Lets the actual developer skip the trial lock entirely on their own
+    machine, without weakening it for anyone else. It only works if a local
+    file named owner.key exists next to the exe AND its contents match
+    OWNER_BYPASS_SECRET exactly — an empty or wrong file does nothing, so a
+    stray file left behind by accident can't silently bypass the lock.
+    Simply never include owner.key in anything built or handed to a
+    customer and the 72-hour trial applies to them exactly as before."""
+    try:
+        if os.path.exists(OWNER_BYPASS_PATH):
+            content = open(OWNER_BYPASS_PATH, "r", encoding="utf-8").read().strip()
+            return content == OWNER_BYPASS_SECRET
+    except Exception as e:
+        logging.debug(f"_owner_bypass_active failed: {e}")
+    return False
 
 
 def check_trial_expired(server_time: float) -> bool:
-    """
-    BUYER-TRIAL BUILD: the owner-bypass mechanism (owner.key /
-    OWNER_BYPASS_SECRET) has been removed entirely from this file on
-    purpose — not just left unused. A buyer binary has no legitimate
-    reason to ever contain that secret: a hardcoded string sits in plain
-    text inside a compiled binary too (recoverable with a plain `strings`
-    scan, no decompiling needed), so leaving it in would let anyone who
-    has this exe grant themselves a permanent trial bypass. The real
-    owner-bypass code only exists in the full engine.py, which never
-    gets built into anything handed to a buyer.
-
-    Call with PocketOption's current server time (from a live tick), not
-    the PC clock. First call ever: records that moment as the trial start
-    and returns False. Every call after that: returns True once more than
-    TRIAL_HOURS have passed on PocketOption's own clock since that start.
-    """
+    """Call with PocketOption's current server time (from a live tick), not
+    the PC clock. First call ever: records that moment as the trial start and
+    returns False. Every call after that: returns True once more than
+    TRIAL_HOURS (plus any password-granted EXTENSION_HOURS blocks — see
+    grant_trial_extension()) have passed on PocketOption's own clock since
+    that start. Skipped entirely if _owner_bypass_active() — see above."""
+    if _owner_bypass_active():
+        return False
     start = _load_trial_start()
     if start == "TAMPERED":
         return True
     if start is None:
         _save_trial_start(server_time)
         return False
-    return (server_time - start) > (TRIAL_HOURS * 3600)
+    ts, ext_count = start
+    allowed_hours = TRIAL_HOURS + (ext_count * EXTENSION_HOURS)
+    return (server_time - ts) > (allowed_hours * 3600)
 
 
 # ==============================================================================
@@ -1229,16 +1302,13 @@ CORRELATION_PAIRS = {
 
 
 def get_correlation_companions(asset_name):
-    """
-    BUYER-TRIAL BUILD: always returns [] — the correlation feature is
-    fully disabled here, not just its logging. Every caller already
-    treats an empty companion list as "nothing to do" (no stream
-    subscriptions, no per-bar watch computation, signal-time check
-    short-circuits to insufficient_data at zero cost), so this one
-    change switches the whole feature off with no other edits needed.
-    See the full engine.py for the real implementation.
-    """
-    return []
+    """Returns a list of (companion_asset, relationship) tuples for a real
+    pair with known companions, or [] for anything else (OTC assets
+    included — looked up by exact key, and no OTC asset is a key in
+    CORRELATION_PAIRS)."""
+    if "_otc" in str(asset_name).lower():
+        return []
+    return CORRELATION_PAIRS.get(asset_name, [])
 
 
 def check_correlation_agreements(companions, primary_signal):
@@ -1347,14 +1417,22 @@ _SIGNAL_LOG_FIELDS = [
 
 def log_trade_csv(row: dict):
     """
-    BUYER-TRIAL BUILD: disabled on purpose. This research CSV is only
-    meant for the developer's own calibration data — buyer copies should
-    only ever produce bot_log.txt / bot_error.txt, nothing else. The
-    caller (background_order_watchdog) still calls this every resolved
-    trade exactly as before; it's just a no-op here instead of writing a
-    file. See the full engine.py for the real implementation.
+    Append one resolved trade + the signal meta that triggered it to a
+    flat CSV, for backtesting/calibration (e.g. real win rate by regime,
+    by z-score bucket, signals-per-minute vs Z_THRESHOLD, etc).
+    One row per trade, written at resolution time in
+    background_order_watchdog -- not at signal time, so it always
+    reflects an actual placed trade with a known outcome.
     """
-    return
+    try:
+        file_exists = os.path.exists(SIGNAL_LOG_PATH)
+        with open(SIGNAL_LOG_PATH, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=_SIGNAL_LOG_FIELDS)
+            if not file_exists:
+                writer.writeheader()
+            writer.writerow({k: row.get(k, "") for k in _SIGNAL_LOG_FIELDS})
+    except Exception as e:
+        logging.debug(f"log_trade_csv failed: {e}")
 
 
 # --- CONTINUOUS CORRELATION WATCH LOG (added 2026-12-14) ---
@@ -1376,13 +1454,17 @@ _CORR_WATCH_FIELDS = [
 
 
 def log_correlation_watch(row: dict):
-    """
-    BUYER-TRIAL BUILD: disabled on purpose, same reasoning as
-    log_trade_csv() above — no correlation_watch.csv on a buyer's
-    machine. The caller in on_live_tick's bar-close branch still calls
-    this every closed bar exactly as before; it's just a no-op here.
-    """
-    return
+    """One row per CLOSED bar of a correlation-tracked primary asset —
+    see on_live_tick's bar-close branch for where this gets called."""
+    try:
+        file_exists = os.path.exists(CORR_WATCH_LOG_PATH)
+        with open(CORR_WATCH_LOG_PATH, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=_CORR_WATCH_FIELDS)
+            if not file_exists:
+                writer.writeheader()
+            writer.writerow({k: row.get(k, "") for k in _CORR_WATCH_FIELDS})
+    except Exception as e:
+        logging.debug(f"log_correlation_watch failed: {e}")
 
 
 def ensure_asset_accepted(asset):
@@ -2291,6 +2373,10 @@ async def handle_request(request):
                 "scraped_payout": 0, # Kept structural key placeholder intact for UI payload parity
                 "min_payout": state["min_payout"],
                 "alerts": state["alerts"],
+                "trial_expired": state.get("_trial_expired", False),  # Tells the content script
+                                                                       # whether to show/hide the
+                                                                       # "Extend Trial" link — only
+                                                                       # relevant to Joe's build.
                 "reconcile": state.get("reconcile_request"),  # content script reads this to look a trade's result up on the page
                 "last_trade": {"asset": state["active_asset"]}
             })
@@ -2429,9 +2515,31 @@ async def handle_request(request):
             return web.json_response({"status": "ok"})
 
         # --- 4. STANDARD ACTIONS ---
-        if action == 'STOP': 
-            state["is_running"] = False 
+        if action == 'STOP':
+            state["is_running"] = False
             return web.json_response({"status": "ok"})
+
+        if action == 'EXTEND_TRIAL':
+            # Lets Joe extend his own trial by typing a password shared with
+            # him (Discord/WhatsApp/etc.) instead of needing an owner.key
+            # file placed physically next to his exe — not practical on a
+            # machine Dan doesn't have hands-on access to. See
+            # grant_trial_extension() / EXTENSION_PASSWORD above.
+            submitted = str(data.get('password', '')).strip().lower()
+            if submitted != EXTENSION_PASSWORD:
+                logging.warning("🔑 EXTEND_TRIAL: wrong password submitted.")
+                return web.json_response({"status": "error", "message": "Wrong password."}, status=403)
+            if grant_trial_extension():
+                state["_trial_expired"] = False
+                logging.info(f"🔑 TRIAL EXTENDED by {EXTENSION_HOURS}h via password.")
+                return web.json_response({
+                    "status": "ok",
+                    "message": f"Trial extended by {EXTENSION_HOURS} hours. Click SYNC & START again to resume."
+                })
+            return web.json_response({
+                "status": "error",
+                "message": "Can't extend yet — sync at least once first, or the trial record is invalid."
+            }, status=400)
             
         if action == 'RESET': 
             state.update({"current_step": 0, "daily_profit": 0.0})
