@@ -39,6 +39,7 @@ jobs:
           --standalone
           --assume-yes-for-downloads
           --macos-create-app-bundle
+          --macos-app-icon=logo.icns
           --include-package=pocketoptionapi_async
           --include-package=aiohttp
           --include-package=aiohttp_cors
@@ -46,7 +47,7 @@ jobs:
           --include-package=numpy
           --output-dir=dist
           --output-filename=engine_mac_arm64
-          engine.py
+          engine_buyer_trial.py
 
       - name: Make the binary executable and confirm it exists
         run: |
@@ -107,6 +108,7 @@ jobs:
           --standalone
           --assume-yes-for-downloads
           --macos-create-app-bundle
+          --macos-app-icon=logo.icns
           --include-package=pocketoptionapi_async
           --include-package=aiohttp
           --include-package=aiohttp_cors
@@ -114,7 +116,7 @@ jobs:
           --include-package=numpy
           --output-dir=dist
           --output-filename=engine_mac_intel
-          engine.py
+          engine_buyer_trial.py
 
       - name: Make the binary executable and confirm it exists
         run: |
