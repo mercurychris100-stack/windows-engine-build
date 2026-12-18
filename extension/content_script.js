@@ -709,6 +709,10 @@ const initZigZagBot = () => {
                         modeEl.innerText = "RECONNECTING";
                         modeEl.style.color = "#ff4d4d";
                         if (watchEl) watchEl.innerText = "CONNECTION LOST — RECONNECTING...";
+                    } else if (d.sync_failed) {
+                        modeEl.innerText = "SYNC FAILED";
+                        modeEl.style.color = "#ff4d4d";
+                        if (watchEl) watchEl.innerText = "COULD NOT CONNECT — RETRYING...";
                     } else {
                         modeEl.innerText = "READY";
                         modeEl.style.color = "#ffcc00";
