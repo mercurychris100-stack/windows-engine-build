@@ -46,21 +46,29 @@ jobs:
           --include-package=numpy
           --output-dir=dist
           --output-filename=engine_mac_arm64
-          engine.py
+          engine_buyer_trial.py
 
       - name: Make the binary executable and confirm it exists
         run: |
-          chmod +x "dist/engine_mac_arm64.app/Contents/MacOS/engine_mac_arm64"
-          if [ ! -d "dist/engine_mac_arm64.app" ]; then
-            echo "Build did not produce dist/engine_mac_arm64.app"
+          echo "--- contents of dist/ (for diagnosis if anything below fails) ---"
+          find dist -maxdepth 4
+          APP_DIR=$(find dist -maxdepth 1 -name "*.app" -type d | head -n1)
+          if [ -z "$APP_DIR" ]; then
+            echo "No .app bundle found anywhere in dist/ — see listing above."
             exit 1
           fi
-          echo "Build succeeded: dist/engine_mac_arm64.app"
+          BIN=$(find "$APP_DIR/Contents/MacOS" -type f | head -n1)
+          if [ -z "$BIN" ]; then
+            echo "Found $APP_DIR but no executable inside Contents/MacOS — see listing above."
+            exit 1
+          fi
+          chmod +x "$BIN"
+          echo "Build succeeded: $APP_DIR (executable: $BIN)"
 
       - uses: actions/upload-artifact@v4
         with:
           name: engine-mac-arm64
-          path: dist/engine_mac_arm64.app
+          path: dist/*.app
 
   build-mac-intel:
     # Intel Macs. "macos-15-intel" is GitHub's x86_64 runner — arm64 binaries
@@ -106,18 +114,26 @@ jobs:
           --include-package=numpy
           --output-dir=dist
           --output-filename=engine_mac_intel
-          engine.py
+          engine_buyer_trial.py
 
       - name: Make the binary executable and confirm it exists
         run: |
-          chmod +x "dist/engine_mac_intel.app/Contents/MacOS/engine_mac_intel"
-          if [ ! -d "dist/engine_mac_intel.app" ]; then
-            echo "Build did not produce dist/engine_mac_intel.app"
+          echo "--- contents of dist/ (for diagnosis if anything below fails) ---"
+          find dist -maxdepth 4
+          APP_DIR=$(find dist -maxdepth 1 -name "*.app" -type d | head -n1)
+          if [ -z "$APP_DIR" ]; then
+            echo "No .app bundle found anywhere in dist/ — see listing above."
             exit 1
           fi
-          echo "Build succeeded: dist/engine_mac_intel.app"
+          BIN=$(find "$APP_DIR/Contents/MacOS" -type f | head -n1)
+          if [ -z "$BIN" ]; then
+            echo "Found $APP_DIR but no executable inside Contents/MacOS — see listing above."
+            exit 1
+          fi
+          chmod +x "$BIN"
+          echo "Build succeeded: $APP_DIR (executable: $BIN)"
 
       - uses: actions/upload-artifact@v4
         with:
           name: engine-mac-intel
-          path: dist/engine_mac_intel.app
+          path: dist/*.app
