@@ -304,8 +304,31 @@ def detect_demo_from_ssid(raw_ssid: str) -> bool:
 # mismatch (or either copy being tampered with) is treated as an already-
 # expired trial, not a clean slate.
 # ==============================================================================
+def _app_base_dir():
+    """Absolute folder this program is actually running from — deliberately
+    NOT the shell's current working directory. "trial.dat" used to be a bare
+    relative path, which resolves against whatever cwd happens to be active
+    when the exe/script is launched — different every time someone runs it
+    from a different Terminal session, a different folder, or a reinstalled
+    copy. The hidden shadow copy (_trial_shadow_path()) always lives at one
+    fixed, absolute location regardless of cwd, so the moment trial.dat's
+    cwd-relative location drifts, the two stop matching and get treated as
+    tampered — even though nothing was actually tampered with. Anchoring
+    both to one real, stable, absolute path fixes that."""
+    try:
+        if getattr(sys, 'frozen', False) or '__compiled__' in globals():
+            # Running as the compiled exe/app (Nuitka sets __compiled__,
+            # PyInstaller-style builds set sys.frozen) — use the actual
+            # binary's own folder, not sys.argv[0]'s cwd-relative form.
+            return os.path.dirname(os.path.abspath(sys.argv[0]))
+        return os.path.dirname(os.path.abspath(__file__))
+    except Exception as e:
+        logging.debug(f"_app_base_dir() failed, falling back to cwd: {e}")
+        return os.getcwd()
+
+
 TRIAL_HOURS = 72
-TRIAL_PATH = "trial.dat"
+TRIAL_PATH = os.path.join(_app_base_dir(), "trial.dat")
 TRIAL_SECRET = "zz-sniper-trial-2026"  # baked into this file, which PyArmor obfuscates before shipping
 
 # --- PASSWORD-BASED TRIAL EXTENSION (added 2026-12-18) ---
@@ -922,9 +945,11 @@ async def rebuild_connection():
         new = await connect_fresh_client()
         if new is None:
             logging.error("❌ Could not re-establish the connection. Will try again shortly.")
+            state["sync_failed"] = True
             return False
         state["client"] = new
         state["last_stream_time"] = time.time()
+        state["sync_failed"] = False
         logging.info("✅ Reconnected successfully.")
         status_log.info("Connection successful")
     await resubscribe_active_asset(new)
@@ -1983,7 +2008,13 @@ async def strategy_loop():
                                 mult = float(state["multipliers"][i]) if i < len(state["multipliers"]) else 1.0
                                 if mult <= 0:
                                     state["is_running"] = False
-                                    logging.warning(f"🛑 STOP: Multiplier at level {i+1} is 0. Killing Engine.")
+                                    alert_msg = (f"🛑 STOPPED: Multiplier at box {i+1} is 0 (or negative), so the "
+                                                 f"recovery ladder can't continue past step {i+1}. Fix that box's "
+                                                 f"multiplier, or the bot will stop here every time a streak reaches "
+                                                 f"this depth.")
+                                    state["alerts"].append(alert_msg)
+                                    logging.warning(alert_msg)
+                                    status_log.info(f"Stopped: multiplier at box {i+1} is non-positive")
                                     break
                                 stake = round(stake * mult, 2)
                             except:
@@ -2181,6 +2212,10 @@ async def handle_request(request):
                 "manual_pause": False,
                 "ever_connected": False,  # Fresh session — "AWAITING SYNC..." is accurate again
                                            # until the first real connection comes up.
+                "sync_failed": False,  # Cleared on every fresh SYNC attempt; set True below if
+                                        # connect_fresh_client() can't reach PocketOption at all,
+                                        # so the panel can show "SYNC FAILED" instead of silently
+                                        # looking identical to "haven't synced yet".
                 "current_step": 0,
                 "payout": 100,  # Let payout_monitor() take over immediately after WebSocket connects
                 "alerts": []
@@ -2244,9 +2279,12 @@ async def handle_request(request):
                         client = await connect_fresh_client()
                         if client is None:
                             logging.error("❌ SYNC could not connect. The connection monitor will keep trying in the background.")
+                            state["sync_failed"] = True
+                            status_log.info("Sync failed")
                             return
                         state["client"] = client
                         state["last_stream_time"] = time.time()
+                        state["sync_failed"] = False
                     stream_ok = False
                     try:
                         await state["client"].subscribe_symbol_stream(
@@ -2366,6 +2404,12 @@ async def handle_request(request):
                                                                         # right now is a genuine
                                                                         # network drop (True) or
                                                                         # just not-yet-synced (False)
+                "sync_failed": state.get("sync_failed", False),  # True when SYNC (or a background
+                                                                   # reconnect) genuinely tried and
+                                                                   # failed to reach PocketOption at
+                                                                   # all, so the panel can show that
+                                                                   # instead of looking identical to
+                                                                   # "haven't synced yet"
                 "is_paused": state.get("is_paused", False),
                 "manual_pause": state.get("manual_pause", False),  # So the content script knows not to bother proposing an auto-switch
                 "is_demo": state.get("is_demo", True),  # Confirmed live vs. demo websocket payout stays consistent; content script skips page-scraping on live
