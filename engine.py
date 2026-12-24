@@ -9,8 +9,9 @@ import csv
 from collections import deque
 import pandas as pd
 import numpy as np
-import re  
-from aiohttp import web        
+import re
+import datetime
+from aiohttp import web
 import aiohttp_cors 
 import io  # Added for safe text wrapping
 
@@ -147,12 +148,22 @@ state = {
                                    # lets the content script tell "never synced yet" apart from
                                    # "was connected, just lost it" (a real network drop), since
                                    # is_connected alone looks identical in both cases.
+    "reconnected_at": 0,           # time.time() of the last reconnect — see RECONNECT_COOLDOWN_SEC
+                                   # in place_new_order(). 0 means "never" (or a first-ever SYNC),
+                                   # which is already far enough in the past to never hold anything up.
+    "cached_balance": None,        # Kept fresh by balance_refresher() — see BALANCE_CACHE_MAX_AGE_SEC
+    "cached_balance_time": 0,      # and place_new_order(), which reads this instead of its own live fetch.
     "multipliers": [1.0] * 10,    # Updated to 10 slots to match UI boxes
     "base_amount": 1.0, 
-    "current_stake": 1.0, 
-    "current_step": 0, 
+    "current_stake": 1.0,
+    "current_step": 0,
+    "trade_cycle_id": 0,           # Bumped every time the ladder resets back to Step 0
+                                   # (win, fresh SYNC, manual RESET) — see log_activity()/
+                                   # build_ticker_entries(): keeps the ticker's trade history
+                                   # scoped to just the CURRENT cycle, not past ones too.
     "order_error": None,           # last order refusal reported by PocketOption (see on_order_refusal)
     "refusals_in_row": 0,
+    "last_refusal": None,         # {time, code, hint, count, asset} — shown on the panel from the 1st refusal, not just the 3rd
     "duration": 5,                 # Trade expiry in seconds, from the EXP (S) box. Independent of
                                     # chart_tf (the bar size); defaults to chart_tf if the box is empty
     "chart_tf": 5,                 # The ONE active timeframe, set from the UI — any
@@ -165,9 +176,38 @@ state = {
     "funds_to_risk": 400.0, 
     "last_bar_time": 0, 
     "ssid": "", 
-    "alerts": [], 
+    "alerts": [],
+    "activity_log": [],           # Rolling live-decision history — see log_activity() below
+
+    # --- SMART STAKE --- (off by default; see the SMART STAKE block further
+    # down for the full mechanics). "enabled" is set by the toggle at SYNC;
+    # "affirmed" only becomes True once the questionnaire's Affirm button
+    # has actually locked in valid numbers — a bot can be "enabled" but not
+    # yet "affirmed" right after a fresh SYNC with the toggle on.
+    "smart_stake_enabled": False,
+    "smart_stake_affirmed": False,
+    "smart_stake_levels": 0,
+    "smart_stake_mode": None,          # "FIXED" or "LIVE"
+    "smart_stake_profit_mode": None,   # "A" or "B" — LIVE only
+    "smart_stake_locked_base": None,
+    "smart_stake_locked_funds": None,
+    "smart_stake_locked_min_payout": None,
+    "smart_stake_offsets": [],         # permanent (Fixed/Option A) or dynamic (Option B) trim, per step
+    "smart_stake_stakes": [],          # last-computed $ stake per step, for the read-only multiplier readout
+    "smart_stake_cycle_loss": 0.0,     # actual money lost so far THIS cycle — Live Ladder's real prior_loss
+    "smart_stake_trimmed_steps": [],   # which steps (1-indexed) got trimmed at Affirm — for the panel
+    "smart_stake_worst_case_total": 0.0,  # total $ if every level lost, under the locked worst case
+
     "payout": 0,                  # Block trading until WebSocket delivers real payout data
+    "payout_history": {},         # Per-asset deque of (time, payout) — see payout_monitor()
+                                   # and get_payout_trend(). Shadow-logged only (signal_log.csv's
+                                   # payout_now/payout_trend_30s columns), never gates a trade.
     "min_payout": 90,
+    "mood_probe_lines": 0,         # EXPERIMENTAL (2026-12-23) — see _log_mood_probe() /
+    "mood_probe_seen_types": set(),  # _on_unknown_event_mood_probe(). Pure observation, capped,
+                                   # never read by anything that trades. Safe to remove later.
+    "order_echo_lines": 0,          # EXPERIMENTAL (2026-12-24) — see _on_order_opened_echo_check().
+    "order_echo_raw_logged": 0,     # Pure observation/comparison, capped, never gates a trade.
     "content_payout": None,       # Content script's own scraped-vs-websocket decision
     "content_payout_time": 0,     # When content_payout was last reported, for freshness checks
     "live_low_payout_since": 0,   # Live-only engine-side auto-switch: 0 = fine, timestamp = been
@@ -181,6 +221,10 @@ state = {
     # =========================================================================
     "bar_tracker": {},            # Per-asset bar aggregation for the ONE active
                                    # timeframe (chart_tf) — see on_live_tick()
+    "bar_tracker_htf": {},         # Per-asset bar aggregation for the higher,
+                                   # confirmation-only timeframe — see
+                                   # on_live_tick()/get_htf_bias(). Independent
+                                   # of chart_tf's own bar_tracker above.
     "last_processed_bar": {},     # Per asset — the start-time of the last bar
                                    # this engine already evaluated, so a closed
                                    # bar is only ever checked once, not
@@ -306,15 +350,11 @@ def detect_demo_from_ssid(raw_ssid: str) -> bool:
 # ==============================================================================
 def _app_base_dir():
     """Absolute folder this program is actually running from — deliberately
-    NOT the shell's current working directory. "trial.dat" used to be a bare
-    relative path, which resolves against whatever cwd happens to be active
-    when the exe/script is launched — different every time someone runs it
-    from a different Terminal session, a different folder, or a reinstalled
-    copy. The hidden shadow copy (_trial_shadow_path()) always lives at one
-    fixed, absolute location regardless of cwd, so the moment trial.dat's
-    cwd-relative location drifts, the two stop matching and get treated as
-    tampered — even though nothing was actually tampered with. Anchoring
-    both to one real, stable, absolute path fixes that."""
+    NOT the shell's current working directory. Still used elsewhere for
+    general app-relative lookups, but no longer for trial.dat (see
+    _trial_primary_dir below) — a bare folder-relative path meant the trial
+    reset every time the exe/app was reinstalled or re-extracted to a new
+    folder, which is exactly the hole this function's replacement closes."""
     try:
         if getattr(sys, 'frozen', False) or '__compiled__' in globals():
             # Running as the compiled exe/app (Nuitka sets __compiled__,
@@ -327,8 +367,32 @@ def _app_base_dir():
         return os.getcwd()
 
 
+def _trial_primary_dir():
+    """Where the visible trial.dat lives — a normal, stable, OS-standard
+    per-user app-data folder, completely independent of wherever the exe/app
+    binary itself happens to be installed or extracted. This is deliberately
+    NOT _app_base_dir(): a trial.dat tied to the binary's own folder resets
+    every time someone reinstalls, re-extracts to a new folder, or downloads
+    a fresh copy — none of which should ever grant a new trial. It's also
+    deliberately a different folder from _trial_shadow_path()'s hidden
+    location, so finding and deleting one doesn't mean finding the other."""
+    try:
+        if sys.platform == 'win32':
+            base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+            d = os.path.join(base, "ZigZagSniper")
+        elif sys.platform == 'darwin':
+            d = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "ZigZagSniper")
+        else:
+            d = os.path.join(os.path.expanduser("~"), ".config", "ZigZagSniper")
+        os.makedirs(d, exist_ok=True)
+        return d
+    except Exception as e:
+        logging.debug(f"_trial_primary_dir failed, falling back to app folder: {e}")
+        return _app_base_dir()  # last resort — old behavior, better than crashing
+
+
 TRIAL_HOURS = 72
-TRIAL_PATH = os.path.join(_app_base_dir(), "trial.dat")
+TRIAL_PATH = os.path.join(_trial_primary_dir(), "trial.dat")
 TRIAL_SECRET = "zz-sniper-trial-2026"  # baked into this file, which PyArmor obfuscates before shipping
 
 # --- PASSWORD-BASED TRIAL EXTENSION (added 2026-12-18) ---
@@ -528,6 +592,331 @@ def check_trial_expired(server_time: float) -> bool:
 # ==============================================================================
 PENDING_TRADE_PATH = "pending_trade.json"
 PENDING_MAX_AGE_SEC = 3 * 3600   # A leftover trade older than this is discarded, not recovered
+
+# PocketOption's own hard floor/ceiling on any single stake — checked at SYNC
+# (Base Stake) and at runtime (every computed ladder step), so a stake that
+# would be refused by PocketOption itself is caught here first instead of
+# wasting a signal on a guaranteed rejection.
+MIN_STAKE = 1.0
+MAX_STAKE = 20000.0
+
+# ==============================================================================
+# ACTIVITY LOG — rolling, timestamped, bounded list of notable live
+# decisions (trade fired, win/loss, payout pause, etc). Distinct from
+# state["alerts"] (one-time popups the content script shows and dismisses):
+# this is the data pipeline for a future "ad board"-style moving ticker —
+# the display design is deferred, but the mechanism (collecting + exposing
+# the entries) is built now. Only meaningful while the bot is actively
+# running and connected, since every call site below only fires in that
+# context already.
+# ==============================================================================
+ACTIVITY_LOG_MAX = 50
+# Backstop only — real staleness is now judged by category/asset relevance
+# (see build_ticker_entries below), not by a blind clock. This just catches
+# anything that somehow slips past that (very long idle gaps, edge cases),
+# so nothing can sit on the ticker forever.
+ACTIVITY_LOG_MAX_AGE_SEC = 1800  # 30 minutes
+
+# Categories that represent a CURRENT STATUS rather than a one-off event —
+# a newer entry in the same category always supersedes an older one, so only
+# the latest of each is ever shown, regardless of how recent the older one
+# still is. Categories not listed here ("trade", "refusal", "misc") are
+# journal-style: many can be shown at once, newest first.
+STATUS_CATEGORIES = {"pause_state", "connection", "smart_stake"}
+
+def log_activity(msg, category="misc", asset=None, cycle=None):
+    """Appends one short line to the rolling activity log, trimmed to the
+    most recent ACTIVITY_LOG_MAX entries. Never raises — a logging-pipeline
+    hiccup should never be able to take down a live trade.
+
+    category/asset drive what actually stays ELIGIBLE to show on the ticker
+    (see build_ticker_entries): a "status" category (is it paused? connected?
+    affirmed?) only ever shows its single latest entry, and anything tagged
+    with an asset disappears once that asset is no longer the one you're
+    trading — instead of relying on a blind age cutoff to judge relevance.
+
+    cycle (trade entries only) ties an entry to the martingale cycle it
+    happened in (state["trade_cycle_id"], bumped on every win-reset back to
+    Step 0, every fresh SYNC, and manual RESET) — see build_ticker_entries,
+    which drops any "trade" entry from a cycle that isn't the current one.
+    Without this, a finished cycle's "Step 1" trade could still be sitting
+    in the ticker's rolling window right alongside the new cycle's own
+    "Step 1" or "Step 3" trade, reading like a contradiction."""
+    try:
+        entry = {"time": time.time(), "msg": msg, "category": category, "asset": asset, "cycle": cycle}
+        log = state.setdefault("activity_log", [])
+        log.append(entry)
+        if len(log) > ACTIVITY_LOG_MAX:
+            del log[:len(log) - ACTIVITY_LOG_MAX]
+    except Exception as e:
+        logging.debug(f"log_activity failed (non-fatal): {e}")
+
+
+def build_ticker_entries(full_log, active_asset, active_cycle=None):
+    """Filters the full activity log down to what's still actually relevant
+    right now, for the ticker display only (state["activity_log"] itself
+    keeps the complete history untouched):
+      - "trade" entries from a cycle other than active_cycle are dropped —
+        only the CURRENT martingale cycle's own trades show, so a finished
+        cycle's steps never sit alongside the new cycle's.
+      - A "status" category (pause/connection/smart-stake) keeps only its
+        single most recent entry — an older one is, by definition, superseded.
+      - Anything tagged with an asset that no longer matches the asset you're
+        currently trading is dropped — it was never about "right now" once
+        you've moved on.
+      - Everything else (trades, refusals, Friday warnings) is a journal:
+        kept as a rolling list, most recent first.
+      - A hard age cutoff (ACTIVITY_LOG_MAX_AGE_SEC) is applied on top of all
+        of this as a backstop, not the primary mechanism.
+    """
+    now = time.time()
+    fresh = [e for e in full_log if now - e.get("time", 0) <= ACTIVITY_LOG_MAX_AGE_SEC]
+
+    latest_per_status_category = {}
+    journal = []
+    for e in fresh:
+        cat = e.get("category", "misc")
+        e_asset = e.get("asset")
+        if e_asset and active_asset and e_asset != active_asset:
+            continue  # about a pair you've since moved on from
+        if cat == "trade" and active_cycle is not None and e.get("cycle") is not None and e.get("cycle") != active_cycle:
+            continue  # a trade from a finished cycle — the new cycle has started fresh
+        if cat in STATUS_CATEGORIES:
+            # Keep overwriting — the last one wins, since we're iterating oldest-first.
+            latest_per_status_category[cat] = e
+        else:
+            journal.append(e)
+
+    # Status entries (pause/connection/smart-stake) go FIRST, most-recent
+    # category change first — these are the "something needs to be told
+    # right now" entries, so they lead the ticker text instead of waiting
+    # in line behind older journal items. The journal follows, newest
+    # first. The client displays this list in this same order, so a fresh
+    # pause/disconnect is the very first thing that scrolls into view the
+    # moment it happens, not something buried after a dozen older entries.
+    status_entries = sorted(latest_per_status_category.values(), key=lambda e: e.get("time", 0), reverse=True)
+    journal.sort(key=lambda e: e.get("time", 0), reverse=True)
+    combined = status_entries + journal
+    return combined
+
+
+# ==============================================================================
+# SMART STAKE
+# ------------------------------------------------------------------------------
+# Off by default. When affirmed (via the SMART_STAKE_AFFIRM action, after a
+# normal SYNC), it takes over the stake calculation that would otherwise come
+# from the plain multiplier chain — see the BRAIN CENTER block in
+# strategy_loop(). Full spec recap:
+#   - Step 0 is always exactly the user's own Base Stake, no formula.
+#   - Steps 1..N use the "% of recovered loss" target schedule below:
+#     stake = prior_loss * (1 + target_% / 100) / payout. Safe for any
+#     positive payout, unlike a "% of stake" formula (which can divide by
+#     zero/negative whenever payout <= target%).
+#   - Fixed Ladder: every step uses the locked Minimum Payout as the
+#     worst-case payout, for the WHOLE session — immune to asset switching
+#     or payout drift, because it never depended on a live number anyway.
+#   - Live Ladder: recalculates each step's stake AT THAT TRADE using
+#     whatever real live payout exists then. Safe because real payout can
+#     never fall below Minimum Payout (auto-switch prevents it), so a live-
+#     calculated stake is always <= the worst-case ceiling already
+#     validated at sync/reset.
+#   - The worst-case ceiling (what's safe to spend) is set ONCE per cycle —
+#     at sync (first time) and at every reset after a win (Option B only
+#     re-assesses it there, never mid-cycle).
+#   - Trim: if the standard schedule doesn't fit inside Funds to Risk under
+#     the worst case, trim percentage points off each step (capped per
+#     step), cumulatively and lazily (Step1 first, only touch Step2 if
+#     Step1's cap alone isn't enough), using a precise numeric solve for the
+#     smallest trim that fits — never just slapping on the full cap.
+#   - Option A (strict): the sync-time trim is permanent for the whole
+#     session, period — never loosens even if profit comes in.
+#   - Option B (use profit, Live Ladder only): re-assessed at every reset
+#     (never mid-cycle) in two phases — Phase 1 restores the original trim
+#     back toward 0 (precise solve, step-ordered, mirroring the forward
+#     trim); Phase 2 (only once fully restored) grants a flat +3-point
+#     bonus progressively Step1->Step10, all-or-nothing per step. If
+#     available budget later shrinks (should only happen if the whole
+#     session is a net loss — the bot would be stopping anyway), the same
+#     mechanism naturally walks any bonus/restoration back down first.
+# ==============================================================================
+SMART_STAKE_STANDARD_PCT = [130.0, 64.29, 47.44, 41.62, 39.43, 38.60, 38.23, 38.09, 38.05, 38.02]
+SMART_STAKE_TRIM_CAPS = [13.0, 8.0, 6.0, 3.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]
+SMART_STAKE_BONUS_CAP = 3.0
+SMART_STAKE_MAX_LEVELS = 10
+SMART_STAKE_MIN_LEVELS = 2
+
+
+def smart_stake_worst_case(base, levels, pct_offsets, payout_pct):
+    """Simulates the full ladder (Step 0 = base, Steps 1..levels-1 from the
+    '% of recovered loss' formula) using a single payout_pct for every step
+    — the worst-case assumption Fixed Ladder always uses, and the ceiling
+    Live Ladder is validated against at sync/reset. Returns
+    (stakes_list, total_if_every_step_loses)."""
+    base = max(float(base), 0.01)
+    stakes = [round(base, 2)]
+    prior_loss = stakes[0]
+    payout_frac = max(float(payout_pct), 1.0) / 100.0
+    for step in range(1, levels):
+        idx = step - 1
+        pct = SMART_STAKE_STANDARD_PCT[idx] + (pct_offsets[idx] if idx < len(pct_offsets) else 0.0)
+        pct = max(pct, -99.0)  # guard against a nonsensical negative/zero multiplier
+        stake = (prior_loss * (1.0 + pct / 100.0)) / payout_frac
+        stake = round(stake, 2)
+        stakes.append(stake)
+        prior_loss += stake
+    return stakes, prior_loss
+
+
+def smart_stake_solve_trim(base, levels, min_payout, funds_to_risk):
+    """Finds the minimal, cumulative, step-ordered trim that makes the
+    worst-case ladder fit inside funds_to_risk, each step's reduction capped
+    by SMART_STAKE_TRIM_CAPS. Uses bisection for a precise minimal trim at
+    each step instead of just applying the full cap. Returns
+    (offsets, fits) — offsets are <= 0 (points trimmed off), fits is False
+    only when even every step's full cap still isn't enough."""
+    n = levels - 1
+    offsets = [0.0] * n
+    _, total = smart_stake_worst_case(base, levels, offsets, min_payout)
+    if total <= funds_to_risk:
+        return offsets, True
+
+    for i in range(n):
+        cap = SMART_STAKE_TRIM_CAPS[i] if i < len(SMART_STAKE_TRIM_CAPS) else 2.0
+        test = list(offsets)
+        test[i] = -cap
+        _, total_at_cap = smart_stake_worst_case(base, levels, test, min_payout)
+        if total_at_cap > funds_to_risk:
+            offsets[i] = -cap  # even the full cap isn't enough alone — take it, move on
+            continue
+        lo, hi = 0.0, cap
+        for _ in range(40):
+            mid = (lo + hi) / 2.0
+            test[i] = -mid
+            _, total_mid = smart_stake_worst_case(base, levels, test, min_payout)
+            if total_mid <= funds_to_risk:
+                hi = mid
+            else:
+                lo = mid
+        offsets[i] = -hi
+        return offsets, True
+
+    return offsets, False  # maxed out every cap and still doesn't fit
+
+
+def smart_stake_recompute_offsets_for_reset(current_offsets, base, levels, min_payout, available_budget):
+    """Option B only — called once per reset (a win), never mid-cycle.
+    Phase 1 pays back the original trim, step by step in order, with the
+    same precise bisection solve as the forward trim. Phase 2 (only once
+    every offset is back to its full standard percentage) grants a flat
+    +3-point bonus, progressively Step1->Step10, all-or-nothing per step.
+    Also serves as the defensive reversal: if available_budget has shrunk
+    since the offsets were last set, each step re-checks what it can
+    actually afford, so a bonus or restoration that's no longer affordable
+    gets walked back down the same way it was granted."""
+    n = levels - 1
+    offsets = list(current_offsets) if current_offsets else [0.0] * n
+    if len(offsets) < n:
+        offsets = offsets + [0.0] * (n - len(offsets))
+
+    # --- DEFENSIVE REVERSAL FIRST ---
+    # Only relevant if available_budget has actually shrunk below what the
+    # CURRENT offsets need — which, per Dan, should only happen if the whole
+    # session has gone to a net loss (a reset only ever follows a win, and
+    # every win nets positive profit after recovering losses), in which case
+    # the bot would be stopping on its own regardless. Kept purely as a
+    # safety net, not expected to trigger in normal operation.
+    _, total_now = smart_stake_worst_case(base, levels, offsets, min_payout)
+    if total_now > available_budget:
+        # Undo bonus first, step N back to step 1 (reverse of how it was
+        # granted), stopping as soon as it fits again.
+        for i in range(n - 1, -1, -1):
+            if offsets[i] > 1e-9:
+                offsets[i] = 0.0
+                _, t = smart_stake_worst_case(base, levels, offsets, min_payout)
+                if t <= available_budget:
+                    return offsets
+        # Still doesn't fit with every bonus stripped — re-trim from
+        # scratch against the new (smaller) budget, using the same caps,
+        # and never end up LESS trimmed than that fresh solve says is safe.
+        fresh_offsets, _fits = smart_stake_solve_trim(base, levels, min_payout, available_budget)
+        offsets = [min(a, b) for a, b in zip(offsets, fresh_offsets)]
+        return offsets
+
+    # --- PHASE 1: restore trim, in order ---
+    for i in range(n):
+        if offsets[i] < -1e-9:
+            test = list(offsets)
+            test[i] = 0.0
+            _, total_full = smart_stake_worst_case(base, levels, test, min_payout)
+            if total_full <= available_budget:
+                offsets[i] = 0.0
+                continue
+            lo, hi = offsets[i], 0.0
+            best = offsets[i]
+            for _ in range(40):
+                mid = (lo + hi) / 2.0
+                test[i] = mid
+                _, total_mid = smart_stake_worst_case(base, levels, test, min_payout)
+                if total_mid <= available_budget:
+                    best = mid
+                    lo = mid
+                else:
+                    hi = mid
+            offsets[i] = best
+            return offsets  # still short here — stop, don't touch later steps this reset
+
+    # --- PHASE 2: all-or-nothing +3 bonus, in order ---
+    for i in range(n):
+        if offsets[i] < SMART_STAKE_BONUS_CAP - 1e-9:
+            test = list(offsets)
+            test[i] = SMART_STAKE_BONUS_CAP
+            _, total_bonus = smart_stake_worst_case(base, levels, test, min_payout)
+            if total_bonus <= available_budget:
+                offsets[i] = SMART_STAKE_BONUS_CAP
+            else:
+                break  # can't afford the full bonus here — stop, don't skip ahead
+
+    return offsets
+
+
+def smart_stake_on_reset_win():
+    """Called from every path that resets current_step to 0 on a win (the
+    live watchdog, page-reconciliation, and balance-fallback paths all
+    reset the ladder position, so Option B's reassessment has to happen
+    from all three, not just the live one). Resets the per-cycle real-loss
+    tracker, and — Option B only — re-assesses the trim/bonus offsets
+    against the fresh available budget before the next cycle starts."""
+    global state
+    state["smart_stake_cycle_loss"] = 0.0
+    if not state.get("smart_stake_enabled") or not state.get("smart_stake_affirmed"):
+        return
+    if state.get("smart_stake_mode") != "LIVE" or state.get("smart_stake_profit_mode") != "B":
+        return
+    try:
+        levels = state["smart_stake_levels"]
+        base = state["smart_stake_locked_base"]
+        min_payout = state["smart_stake_locked_min_payout"]
+        available_budget = state.get("funds_to_risk", 0.0) + state.get("daily_profit", 0.0)
+        new_offsets = smart_stake_recompute_offsets_for_reset(
+            state.get("smart_stake_offsets", []), base, levels, min_payout, available_budget
+        )
+        state["smart_stake_offsets"] = new_offsets
+        log_activity("Smart Stake: re-assessed trim/bonus at reset (Option B)", category="smart_stake")
+    except Exception as e:
+        logging.debug(f"smart_stake_on_reset_win failed (non-fatal): {e}")
+
+
+def smart_stake_display_multipliers(levels, stakes):
+    """Smart Stake's multiplier boxes are read-only, auto-filled with the
+    RESULT of the calculation (stake[i] / stake[i-1]), never an input to
+    it — there is no 'multiplier' input at all once Smart Stake is active.
+    Pads out to 10 boxes (1.0 = inert) so the UI's fixed 10-box layout
+    still has something sane in every slot."""
+    out = [1.0] * 10
+    for i in range(1, min(levels, len(stakes))):
+        prev = stakes[i - 1] if stakes[i - 1] else 1.0
+        out[i - 1] = round(stakes[i] / prev, 4) if prev else 1.0
+    return out
 RECONCILE_WAIT_SEC = 180         # Total time to keep asking the page (a blackout can outlast one quick try:
                                  # the page itself may still be offline or catching up)
 RECONCILE_TRY_SEC = 10           # Time allowed for the page to answer each individual ask
@@ -666,19 +1055,24 @@ def apply_recovered_result(pend, res, source="page"):
         state["daily_profit"] += returned
         logging.info(f"💰 CONTRACT RESOLVED [WIN] | ID: {trade_id} | Net: +${net:.2f} {tag}")
         status_log.info("Trade won")
+        log_activity(f"WIN on {meta.get('asset', state.get('active_asset'))} — net +${net:.2f}", category="trade", asset=meta.get('asset', state.get('active_asset')), cycle=state.get("trade_cycle_id", 0))
         _stat("wins")
         log_trade_csv({**meta, "timestamp": time.time(), "stake": stake,
                        "trade_id": trade_id, "outcome": "WIN", "net_profit": net})
         state["current_step"] = 0
         state["consecutive_losses"] = 0
+        state["trade_cycle_id"] = state.get("trade_cycle_id", 0) + 1
+        smart_stake_on_reset_win()
     else:  # LOSS
         state["current_step"] += 1
         state["consecutive_losses"] = state.get("consecutive_losses", 0) + 1
+        state["smart_stake_cycle_loss"] = state.get("smart_stake_cycle_loss", 0.0) + stake
         logging.info(
             f"📉 CONTRACT RESOLVED [LOSS] | ID: {trade_id} | Net: -${stake:.2f} | "
             f"Now on Step {state['current_step']} | Streak: {state['consecutive_losses']} {tag}"
         )
         status_log.info("Trade lost")
+        log_activity(f"LOSS on {meta.get('asset', state.get('active_asset'))} — now Step {state['current_step']} (streak {state['consecutive_losses']})", category="trade", asset=meta.get('asset', state.get('active_asset')), cycle=state.get("trade_cycle_id", 0))
         _stat("losses")
         log_trade_csv({**meta, "timestamp": time.time(), "stake": stake,
                        "trade_id": trade_id, "outcome": "LOSS", "net_profit": -stake})
@@ -836,6 +1230,224 @@ async def on_order_refusal(data):
         logging.debug(f"on_order_refusal failed: {e}")
 
 
+# --- EXPERIMENTAL TRADERS-MOOD PROBE (added 2026-12-23) ---
+# Purely observational — does NOT parse, trust, or feed anything from this
+# into trade_meta/signal_log.csv yet, let alone gate a trade. An old
+# reference client (a different, "iqair"-style library this bot does NOT
+# actually run on) subscribed to a "traders-mood-changed" push per asset —
+# the real async library this bot uses has no built-in support for that
+# event at all. This is a cheap, safe-by-construction way to find out
+# whether PocketOption's live feed still sends anything like it, and in
+# what shape, before building real parsing around an assumption:
+#   1. _on_unknown_event_mood_probe() hooks the library's own existing
+#      "unknown_event" hook (already emitted for any recognized JSON frame
+#      whose event name isn't one of the ones the library explicitly
+#      parses — no patching of the library's internals required for this
+#      part, just listening to something it already produces).
+#   2. The raw subscribe request is sent separately (see
+#      resubscribe_active_asset()) using the client's own low-level
+#      send_message(), mirroring the old reference client's request shape.
+#      If the server ignores it, or answers in a shape that isn't even an
+#      "unknown_event" (e.g. a raw frame type the library drops before
+#      that point), we'll simply see nothing in the probe log — which is
+#      itself the answer, and costs nothing to find out.
+# Everything here is wrapped so a wrong assumption fails silently rather
+# than ever reaching into the trading loop. Safe to delete this whole
+# block later regardless of what the probe finds.
+MOOD_PROBE_LOG_PATH = "traders_mood_probe.log"
+MOOD_PROBE_MAX_LINES = 300   # hard cap — stops writing once reached, so a chatty/unexpected event can't run away
+
+
+def _log_mood_probe(line):
+    if state.get("mood_probe_lines", 0) >= MOOD_PROBE_MAX_LINES:
+        return
+    try:
+        with open(MOOD_PROBE_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"{datetime.datetime.utcnow().isoformat()}Z | {line}\n")
+        state["mood_probe_lines"] = state.get("mood_probe_lines", 0) + 1
+    except Exception:
+        pass
+
+
+def _on_unknown_event_mood_probe(data):
+    """Registered on the library's existing "unknown_event" hook (see
+    make_client()). Logs anything mood/trader-related in full, and logs
+    every OTHER distinct unknown event type exactly once (not its full
+    data, just the type name) — so if the real event name turns out to be
+    something other than "traders-mood-changed", we'll still see it show
+    up here instead of silently assuming it never arrived."""
+    try:
+        evt_type = str(data.get("type", ""))
+        low = evt_type.lower()
+        if "mood" in low or "trader" in low:
+            _log_mood_probe(f"MOOD-LIKE EVENT: {data}")
+            return
+        seen = state.setdefault("mood_probe_seen_types", set())
+        if evt_type not in seen:
+            seen.add(evt_type)
+            _log_mood_probe(f"(new unrecognized event type, logged once) {evt_type}")
+    except Exception as e:
+        logging.debug(f"mood probe handler failed: {e}")
+
+
+# --- BROKER-STATED ASSET LINKAGE FOR SHADOW CORRELATION (added 2026-12-24) ---
+# The client library already keeps a live per-asset info cache (refreshed
+# continuously by the same payout feed payout_monitor() already polls),
+# including a "linked_id" field — PocketOption's OWN stated link from one
+# asset to another, for OTC synthetics too. This is a genuinely different,
+# better-justified version of correlation than CORRELATION_PAIRS below: not
+# us guessing a relationship between two symbols, but the broker stating
+# one. We don't know whether that link implies a POSITIVE or NEGATIVE
+# relationship though, so check_correlation_agreements() deliberately does
+# NOT score it toward corr_overall_verdict — it only logs the raw same/
+# opposite-direction match (see the "linked" branch there), so a future
+# CSV can work out the sign empirically instead of us assuming one.
+def get_broker_linked_companion(asset_name):
+    """Resolves asset_name's own broker-stated linked_id back to a symbol,
+    by reading the client's already-populated asset-info cache (no new
+    subscription needed — this data arrives on the same payout feed we
+    already watch). Returns None if the client isn't ready, this asset has
+    no linked_id, or nothing in the cache matches it. Never raises."""
+    client = state.get("client")
+    if not client:
+        return None
+    try:
+        info = client.get_asset_info(asset_name)
+        linked_id = info.get("linked_id") if info else None
+        if not linked_id:
+            return None
+        full = getattr(client, "_asset_info", {}) or {}
+        for sym, other_info in full.items():
+            if sym != asset_name and other_info.get("id") == linked_id:
+                return sym
+    except Exception as e:
+        logging.debug(f"get_broker_linked_companion failed for {asset_name}: {e}")
+    return None
+
+
+# --- ASSET-INFO FIELDS: tradable / expirations / type (added 2026-12-24) ---
+# Three more fields from that same already-populated asset-info cache,
+# tested the same way as everything else today: logged alongside every
+# signal first, not wired into any decision yet, so we can actually see
+# whether they carry real information before trusting them with anything.
+#   - tradable: the broker's own flag for "this asset can be traded right
+#     now at all", separate from payout being low. We currently react only
+#     to payout — if this ever reads false while we're mid-signal, that's
+#     worth knowing regardless of what payout says.
+#   - allowed expiries: the broker's own stated list of expiry durations
+#     this asset accepts. We've hit IncorrectExpTime/IncorrectOpenTime
+#     refusals before without a clean way to tell beforehand whether the
+#     configured duration was even on the asset's own allowed list.
+#     duration_allowed records whether it was, for this specific signal.
+#   - type: the instrument-type category (turbo-option/binary-option/etc)
+#     PocketOption itself files this asset under — mostly informational,
+#     but it's the one thing that would confirm or contradict an assumption
+#     the traders-mood probe is currently built on (that these assets are
+#     all "turbo-option").
+ASSET_TRADABILITY_DEBUG_CAP = 8  # one-off diagnostic, see note below — not a permanent log
+
+def get_asset_tradability_info(asset_name):
+    """Returns (tradable, allowed_expiries, instrument_type) read straight
+    from the client's asset-info cache — no new subscription. Any piece
+    that isn't available comes back as None rather than guessed.
+
+    DIAGNOSTIC (added 2026-12-25): every logged trade so far came back with
+    all four of these fields empty — 502/502 in the last test run. That's
+    not "mostly missing", it's "never once worked", which points at either
+    client.get_asset_info() returning nothing for this asset_name, or
+    returning a dict whose keys aren't actually "tradable"/"expirations"/
+    "type" on the real bundled client (built against a reference checkout
+    of pocketoptionapi_async, not confirmed identical to what's in the real
+    build — see the subscribe_symbol_stream note elsewhere). Rather than
+    guess again, this logs the raw shape for the first few calls so the
+    next bot_log.txt actually shows which of those it is. Capped, logs to
+    the normal bot log (not a separate file) since this is only ever a
+    handful of lines, then goes silent — it never gates or changes
+    anything either way."""
+    client = state.get("client")
+    if not client:
+        return None, None, None
+    debug_n = state.get("_asset_tradability_debug_count", 0)
+    try:
+        info = client.get_asset_info(asset_name)
+        if debug_n < ASSET_TRADABILITY_DEBUG_CAP:
+            state["_asset_tradability_debug_count"] = debug_n + 1
+            if not info:
+                cache = getattr(client, "_asset_info", None)
+                cache_keys = list(cache.keys())[:10] if isinstance(cache, dict) else "N/A (no _asset_info attr)"
+                logging.info(
+                    f"🔎 ASSET-INFO DEBUG: get_asset_info('{asset_name}') returned "
+                    f"{info!r}. Cache has {len(cache) if isinstance(cache, dict) else '?'} "
+                    f"entries, sample keys: {cache_keys}"
+                )
+            else:
+                logging.info(f"🔎 ASSET-INFO DEBUG: get_asset_info('{asset_name}') returned keys={list(info.keys())}, raw={info!r}")
+        if not info:
+            return None, None, None
+        return info.get("tradable"), info.get("expirations"), info.get("type")
+    except Exception as e:
+        if debug_n < ASSET_TRADABILITY_DEBUG_CAP:
+            state["_asset_tradability_debug_count"] = debug_n + 1
+            logging.info(f"🔎 ASSET-INFO DEBUG: get_asset_info('{asset_name}') raised {e!r}")
+        logging.debug(f"get_asset_tradability_info failed for {asset_name}: {e}")
+        return None, None, None
+
+
+# --- ORDER-ECHO MISMATCH CHECK (added 2026-12-24) ---
+# EXPERIMENTAL, logging-only — answers "did a commanded CALL ever actually
+# open as a PUT (or the wrong asset)" with evidence instead of assumption,
+# by comparing PocketOption's OWN echoed order confirmation (this event)
+# against what we commanded, held in state["pending_trade"]. Never gates
+# anything. We don't have a confirmed schema for this event's exact field
+# names, so the first few are logged in full (RAW SAMPLE) to verify the
+# guessed keys are right, separately from the mismatch check itself.
+ORDER_ECHO_LOG_PATH = "order_echo_check.log"
+ORDER_ECHO_MAX_LINES = 500
+
+
+def _log_order_echo(line):
+    if state.get("order_echo_lines", 0) >= ORDER_ECHO_MAX_LINES:
+        return
+    try:
+        with open(ORDER_ECHO_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"{datetime.datetime.utcnow().isoformat()}Z | {line}\n")
+        state["order_echo_lines"] = state.get("order_echo_lines", 0) + 1
+    except Exception:
+        pass
+
+
+def _on_order_opened_echo_check(data):
+    try:
+        if state.get("order_echo_raw_logged", 0) < 5:
+            _log_order_echo(f"RAW SAMPLE (shape check, not yet a mismatch claim): {data}")
+            state["order_echo_raw_logged"] = state.get("order_echo_raw_logged", 0) + 1
+
+        pend = state.get("pending_trade")
+        if not pend:
+            return
+        echoed_asset = data.get("asset")
+        echoed_dir = data.get("action") or data.get("direction")
+        if echoed_dir:
+            echoed_dir = str(echoed_dir).lower()
+        commanded_asset = pend.get("asset")
+        commanded_dir = pend.get("direction")
+
+        mismatches = []
+        if echoed_asset and commanded_asset and echoed_asset != commanded_asset:
+            mismatches.append(f"asset commanded={commanded_asset} echoed={echoed_asset}")
+        if echoed_dir and commanded_dir and echoed_dir != str(commanded_dir).lower():
+            mismatches.append(f"direction commanded={commanded_dir} echoed={echoed_dir}")
+
+        if mismatches:
+            _log_order_echo(f"MISMATCH on trade_id={pend.get('trade_id')}: {'; '.join(mismatches)}")
+            logging.warning(
+                f"⚠️ ORDER ECHO MISMATCH: {'; '.join(mismatches)} "
+                f"(trade_id={pend.get('trade_id')}) — see order_echo_check.log"
+            )
+    except Exception as e:
+        logging.debug(f"order echo check failed (non-fatal, experimental): {e}")
+
+
 def make_client():
     """A fresh client with the library's own reconnect machinery switched off —
     this engine handles reconnection itself (see above)."""
@@ -846,6 +1458,14 @@ def make_client():
         client._websocket.add_event_handler("json_data", on_order_refusal)
     except Exception as e:
         logging.warning(f"Could not hook order-refusal messages: {e}")
+    try:
+        client._websocket.add_event_handler("unknown_event", _on_unknown_event_mood_probe)
+    except Exception as e:
+        logging.debug(f"Could not hook traders-mood probe (non-fatal, experimental): {e}")
+    try:
+        client._websocket.add_event_handler("order_opened", _on_order_opened_echo_check)
+    except Exception as e:
+        logging.debug(f"Could not hook order-echo check (non-fatal, experimental): {e}")
     return client
 
 
@@ -936,6 +1556,22 @@ async def resubscribe_active_asset(client):
                 if attempt < 2:
                     await asyncio.sleep(2.0)
 
+    # --- EXPERIMENTAL TRADERS-MOOD PROBE (added 2026-12-23) ---
+    # Best-effort, observation-only — see _on_unknown_event_mood_probe() /
+    # traders_mood_probe.log above make_client(). Never raises into this
+    # caller either way; if the server ignores it or answers in a shape
+    # the library drops before it reaches us, we just see nothing logged.
+    try:
+        mood_frame = "42" + json.dumps([
+            "subscribeMessage",
+            {"name": "traders-mood-changed",
+             "params": {"routingFilters": {"instrument": "turbo-option", "asset_id": active_asset}}}
+        ], separators=(",", ":"))
+        await client.send_message(mood_frame)
+        logging.info(f"🧪 MOOD PROBE: sent experimental traders-mood subscribe for {active_asset} (observation only, see traders_mood_probe.log).")
+    except Exception as e:
+        logging.debug(f"mood probe subscribe failed (non-fatal, experimental): {e}")
+
 
 async def rebuild_connection():
     """Replace the current client with a fresh, connected one."""
@@ -950,8 +1586,16 @@ async def rebuild_connection():
         state["client"] = new
         state["last_stream_time"] = time.time()
         state["sync_failed"] = False
+        # Marks the moment the connection came back, so place_new_order()
+        # can refuse to fire for a few seconds right after — a freshly
+        # reconnected client can report is_connected=True before the
+        # broker-side session is genuinely settled, which is the likeliest
+        # explanation for an order that gets a local "success" (an ID back)
+        # but never actually registers on PocketOption's own page.
+        state["reconnected_at"] = time.time()
         logging.info("✅ Reconnected successfully.")
         status_log.info("Connection successful")
+        log_activity(f"RECONNECTED on {state.get('active_asset', '?')}", category="connection")
     await resubscribe_active_asset(new)
     return True
 
@@ -985,6 +1629,7 @@ async def connection_monitor():
                 if consecutive_down_ticks >= 2 or consecutive_dead_ticks >= 3:
                     logging.warning("📡 Connection lost or WebSocket stalled. Attempting reconnect...")
                     status_log.info("Connection lost")
+                    log_activity(f"CONNECTION LOST on {state.get('active_asset', '?')} — reconnecting...", category="connection")
                     consecutive_down_ticks = 0
                     consecutive_dead_ticks = 0
                     await rebuild_connection()
@@ -994,7 +1639,98 @@ async def connection_monitor():
         await asyncio.sleep(CONNECTION_CHECK_SEC)
 
 
+# ==============================================================================
+# FRIDAY PRE-WEEKEND CLOSURE WARNING
+# ------------------------------------------------------------------------------
+# Scope (as agreed): every amateur already knows real pairs don't trade on
+# weekends, so this never warns about the weekend closure itself. It only
+# warns while a REAL (non-OTC) pair is actively being traded on a Friday,
+# starting at the earlier/safer edge of the estimated close window — 19:00
+# UTC (8pm Lagos time) — and repeats every 10 minutes from there until the
+# pair actually goes unavailable (see the subscribe-failure hook in
+# strategy_loop() above) or the bot stops trading. The 19:00/21:00 UTC
+# window itself comes from a single real data point (Joe's log showing real
+# pairs vanish around 10pm Nigerian time); the subscribe-failure hook keeps
+# logging the real moment going forward so the window can be tightened with
+# more Fridays' worth of data instead of staying a one-off guess.
+# ==============================================================================
+FRIDAY_WARNING_START_UTC_HOUR = 19   # 8pm Lagos (UTC+1) = 19:00 UTC
+FRIDAY_WARNING_INTERVAL_SEC = 50 * 60
+
+async def friday_closure_monitor():
+    global state
+    last_fired_block = None
+    while True:
+        try:
+            now = datetime.datetime.utcnow()
+            is_friday = (now.weekday() == 4)  # Monday=0 ... Friday=4
+            asset = state.get("active_asset", "") or ""
+            is_real_pair = "_otc" not in asset.lower()
+            past_start = now.hour >= FRIDAY_WARNING_START_UTC_HOUR
+            actively_trading = (
+                state.get("is_running") and not state.get("is_paused")
+                and state.get("client") is not None
+                and getattr(state["client"], "is_connected", False)
+            )
+
+            if is_friday and past_start and is_real_pair and actively_trading:
+                # One alert per 10-minute block, not one per 30s tick.
+                minutes_since_start = (now.hour - FRIDAY_WARNING_START_UTC_HOUR) * 60 + now.minute
+                block = minutes_since_start // (FRIDAY_WARNING_INTERVAL_SEC // 60)
+                if block != last_fired_block:
+                    last_fired_block = block
+                    # 🚨 (not ⚠️) so this actually pops up/sounds on the content
+                    # script — and the embedded timestamp makes every 10-minute
+                    # firing a distinct string, so it isn't deduped away after
+                    # the first one the way a static message would be.
+                    msg = (f"🚨 FRIDAY CLOSE WARNING ({now.strftime('%H:%M')} UTC): {asset} is a real pair — "
+                           f"it can be gone anytime soon as the weekend close approaches.")
+                    state["alerts"].append(msg)
+                    log_activity(msg, category="misc", asset=asset)
+                    logging.warning(msg)
+            else:
+                last_fired_block = None
+        except Exception as e:
+            logging.debug(f"friday_closure_monitor tick failed (non-fatal): {e}")
+
+        await asyncio.sleep(30)
+
+
 LIVE_AUTO_SWITCH_WAIT_SECONDS = 10 * 60  # Same 10-minute grace period as the demo content script
+
+BALANCE_CACHE_MAX_AGE_SEC = 2  # place_new_order() trusts the cache kept fresh by
+                                # balance_refresher() below up to this age, and only
+                                # falls back to its own live fetch if it's gone stale.
+
+
+async def balance_refresher():
+    """Keeps state['cached_balance']/['cached_balance_time'] fresh in the
+    background (about once a second) purely so place_new_order() can read
+    an already-recent balance instantly instead of doing its own live
+    network round-trip right in the critical path between a signal firing
+    and the order actually being sent. That round-trip was adding real,
+    measurable delay (~1s, confirmed from a real log) between the signal
+    and the order landing — enough to tip a short expiry into PocketOption's
+    own IncorrectOpenTime rejection on an unlucky trade. The real-funds
+    guardrail in place_new_order() still gets checked against a real
+    balance every time, just one that's at most BALANCE_CACHE_MAX_AGE_SEC
+    seconds old instead of always doing a fresh fetch in that exact moment."""
+    global state
+    while True:
+        try:
+            if state.get("is_running") and state.get("client") and state["client"].is_connected:
+                account_info = await asyncio.wait_for(state["client"].get_balance(), timeout=3.0)
+                if hasattr(account_info, 'balance'):
+                    bal = float(account_info.balance)
+                elif isinstance(account_info, dict):
+                    bal = float(account_info.get("balance", 0) or account_info.get("data", {}).get("balance", 0))
+                else:
+                    bal = float(account_info)
+                state["cached_balance"] = bal
+                state["cached_balance_time"] = time.time()
+        except Exception as e:
+            logging.debug(f"balance_refresher failed (non-fatal): {e}")
+        await asyncio.sleep(1.0)
 
 
 async def payout_monitor():
@@ -1041,6 +1777,15 @@ async def payout_monitor():
                 content_payout_time = state.get("content_payout_time", 0)
                 content_is_fresh = (content_payout is not None) and (time.time() - content_payout_time <= 5)
                 effective_payout = content_payout if content_is_fresh else ws_payout
+
+                # Shadow payout-trend history — logging only, see
+                # get_payout_trend(). min_payout pass/fail below still uses
+                # effective_payout directly, exactly as before.
+                if effective_payout and effective_payout > 0:
+                    hist = state.setdefault("payout_history", {}).setdefault(
+                        asset, deque(maxlen=PAYOUT_HISTORY_LEN)
+                    )
+                    hist.append((time.time(), effective_payout))
 
                 target_threshold = state.get("min_payout", 80)
                 state["alerts"] = [a for a in state.get("alerts", []) if "LOW PAYOUT" not in a]
@@ -1136,6 +1881,200 @@ import asyncio
 import time
 import logging
 
+# --- MULTI-TIMEFRAME CONFIRMATION + HEIKIN-ASHI (added 2026-12-22) ---
+# The entry signal used to be a straight two-bar continuation on raw OHLC
+# bars at the single trade timeframe — i.e. literal pattern-following, not
+# prediction. Two changes, done together because they're both aimed at the
+# same problem (raw bars are noisy, a single timeframe is easy to fake):
+#   1. The continuation check now runs on Heikin-Ashi bars instead of raw
+#      OHLC — HA bars are each partly an average of the one before them,
+#      which smooths out the single-tick noise that made the old raw-bar
+#      win rate come out close to a coin flip (measured: ~47.6% in
+#      signal_log.csv). The tradeoff is a little lag, which is fine for a
+#      continuation entry since it's trying to catch an already-moving
+#      trend, not a reversal.
+#   2. A second, higher timeframe is tracked purely for direction — the
+#      lower-timeframe (trade) entry is only taken if this higher
+#      timeframe's own latest closed HA bar agrees. This is the
+#      "multi-timeframe confirmation" piece: don't take a short-timeframe
+#      entry that's really just noise fighting the bigger trend.
+# Both are logged into trade_meta (and from there into signal_log.csv) so
+# this can actually be measured against real outcomes the same way the old
+# raw-bar approach was — not just assumed to be better.
+HTF_MULTIPLIER = 6     # higher timeframe = chart_tf * this ...
+HTF_MIN_SECONDS = 30   # ... clamped to at least this many seconds ...
+HTF_MAX_SECONDS = 600  # ... and at most this many.
+
+# --- SHADOW "HIDDEN NUMBER" LEADING-INDICATOR LOGGING (added 2026-12-23) ---
+# None of these gate a trade. They're logged alongside every signal in
+# signal_log.csv purely so a future CSV pull has enough volume to tell
+# whether any of them actually lead price, same discipline as HTF/
+# correlation before them. Four things, picked because they're all
+# genuinely NEW information (not another view of the same closed-bar
+# pattern HA/HTF already use):
+#   1. bar0_body_ratio / bar1_body_ratio — how decisively the signal bar(s)
+#      closed (body as a fraction of the full high-low range). A follow-up
+#      on the one real lead found in Joe's Dec 20 data: moderate-strength
+#      closes (30-60% body) won noticeably more than very strong or very
+#      weak ones in that sample (174 trades — too thin to act on alone).
+#   2. bar0_tick_count / bar0_decel_ratio / bar0_reversal_count — intrabar
+#      tick-level behavior of the bar that just closed, captured WHILE it
+#      was still forming (not just its final OHLC). decel_ratio compares
+#      the back half of the bar's move to the front half (same sign and
+#      >=1 = still accelerating into the close; same sign and <1 = slowing
+#      down; sign flip = it reversed before closing). reversal_count is a
+#      whipsaw/choppiness count. See _compute_tick_stats().
+#   3. payout_now / payout_trend_30s — PocketOption's own payout % reflects
+#      its internal risk model for that asset; this tracks whether it's
+#      been rising or falling over the last ~30s, not just its instant
+#      value (which was already used, but only as a pass/fail threshold,
+#      throwing the trend away). See get_payout_trend().
+#   4. streak_len / streak_dir — how many consecutive closed HA bars (this
+#      asset/timeframe) have gone the same direction, ending at bar0. Logs
+#      the raw number so a future CSV pull can check per-asset whether
+#      long streaks tend to continue or revert, instead of assuming every
+#      asset behaves the same. See get_ha_streak().
+#   5. bar0_vol_regime_ratio — the signal bar's own high-low range compared
+#      to this asset/timeframe's recent average range (added 2026-12-23,
+#      after the hour-of-day pull on the combined CSVs: some hours read a
+#      lot stronger than others, e.g. 63-65% vs ~20-45%, but on too few
+#      distinct calendar days per hour bucket to tell a real time-of-day
+#      effect apart from one volatile session. This is a cheaper, asset-
+#      local stand-in for "is this a volatile moment or a quiet one" that
+#      doesn't need days of data to start meaning something, since it's
+#      self-normalized per asset/timeframe. >1 = this bar's range was
+#      wider than its own recent average (volatility expansion), <1 =
+#      narrower (contraction). Shadow-logged only, same as the other four.
+TICK_HISTORY_CAP = 300      # per-bar intrabar tick cap, so a slow/long bar can't grow this unbounded
+STREAK_HISTORY_LEN = 20     # how many closed HA bars of direction history we keep per asset/tf
+PAYOUT_HISTORY_LEN = 60     # ~3 minutes of payout readings at payout_monitor's 3s poll interval
+PAYOUT_TREND_LOOKBACK_SEC = 30
+VOL_HISTORY_LEN = 20        # how many closed raw bars' ranges we average for the volatility baseline
+
+
+def _htf_seconds_for(tf):
+    return max(HTF_MIN_SECONDS, min(HTF_MAX_SECONDS, tf * HTF_MULTIPLIER))
+
+
+def _heikin_ashi_bar(prev_ha, raw_bar):
+    """
+    Converts one closed raw OHLC bar into its Heikin-Ashi equivalent, given
+    the previous HA bar (or None for the very first bar after a reset).
+
+        HA_close = (O + H + L + C) / 4
+        HA_open  = (prev HA_open + prev HA_close) / 2   (or (O+C)/2 with no prior bar)
+        HA_high  = max(H, HA_open, HA_close)
+        HA_low   = min(L, HA_open, HA_close)
+    """
+    o, h, l, c = raw_bar["open"], raw_bar["high"], raw_bar["low"], raw_bar["close"]
+    ha_close = (o + h + l + c) / 4.0
+    ha_open = (o + c) / 2.0 if prev_ha is None else (prev_ha["open"] + prev_ha["close"]) / 2.0
+    ha_high = max(h, ha_open, ha_close)
+    ha_low = min(l, ha_open, ha_close)
+    return {"start": raw_bar["start"], "open": ha_open, "high": ha_high, "low": ha_low, "close": ha_close}
+
+
+def _compute_tick_stats(ticks):
+    """
+    Intrabar tick-level stats for one just-closed bar — captures HOW price
+    got to its close, not just the close itself, from the raw tick stream
+    that arrived while the bar was still forming. Pure shadow logging (see
+    signal_log.csv's bar0_tick_count/bar0_decel_ratio/bar0_reversal_count),
+    never used to gate a trade. Returns {} if there aren't enough ticks to
+    say anything meaningful.
+    """
+    n = len(ticks)
+    if n < 4:
+        return {"tick_count": n, "decel_ratio": 0.0, "reversal_count": 0}
+
+    mid = n // 2
+    first_half_move = ticks[mid][1] - ticks[0][1]
+    second_half_move = ticks[-1][1] - ticks[mid][1]
+    # Same sign and >=1 => still accelerating into the close; same sign and
+    # <1 => slowing down; opposite sign => it reversed before the bar closed.
+    decel_ratio = round(second_half_move / first_half_move, 4) if first_half_move != 0 else 0.0
+
+    reversal_count = 0
+    last_dir = 0
+    for i in range(1, n):
+        d = ticks[i][1] - ticks[i - 1][1]
+        if d == 0:
+            continue
+        cur_dir = 1 if d > 0 else -1
+        if last_dir != 0 and cur_dir != last_dir:
+            reversal_count += 1
+        last_dir = cur_dir
+
+    return {"tick_count": n, "decel_ratio": decel_ratio, "reversal_count": reversal_count}
+
+
+def _advance_bar_tracker(tracker, tf, price, tick_time):
+    """
+    Shared bucket/close logic for one bar tracker dict — used for both the
+    trade-timeframe tracker and the higher confirmation-timeframe tracker,
+    so the two stay built the exact same way. Mutates `tracker` in place.
+    Returns the just-closed raw bar, or None if no bar closed on this tick.
+
+    Also maintains three shadow, logging-only pieces of history alongside
+    the bars themselves (see the block above _htf_seconds_for's comment for
+    why): each closed bar gets "tick_stats" and "vol_regime_ratio" attached
+    (the latter from a rolling "range_history" of recent bar ranges), and
+    each closed HA bar's direction is appended to a rolling
+    "ha_dir_history" used by get_ha_streak(). None of this affects any
+    trading decision — all three are read only at signal time, for logging.
+    """
+    if tracker.get("tf") != tf:
+        tracker["tf"] = tf
+        tracker["current"] = None
+        tracker["closed"].clear()
+        tracker["ha_closed"].clear()
+        tracker["ha_prev"] = None
+        tracker["current_ticks"] = []
+        tracker["ha_dir_history"] = deque(maxlen=STREAK_HISTORY_LEN)
+        tracker["range_history"] = deque(maxlen=VOL_HISTORY_LEN)
+
+    bucket_start = int(tick_time // tf) * tf
+    current = tracker["current"]
+    closed_bar = None
+
+    if current is None or current["start"] != bucket_start:
+        if current is not None:
+            current["tick_stats"] = _compute_tick_stats(tracker.get("current_ticks") or [])
+
+            # Volatility-regime ratio — compared against bars BEFORE this
+            # one (so it's not just comparing the bar to itself), then this
+            # bar's own range gets folded into the history for the next one.
+            range_hist = tracker.setdefault("range_history", deque(maxlen=VOL_HISTORY_LEN))
+            bar_range = current["high"] - current["low"]
+            avg_prior_range = (sum(range_hist) / len(range_hist)) if range_hist else None
+            current["vol_regime_ratio"] = (
+                round(bar_range / avg_prior_range, 4) if avg_prior_range and avg_prior_range > 0 else None
+            )
+            range_hist.append(bar_range)
+
+            tracker["closed"].append(current)
+            ha_bar = _heikin_ashi_bar(tracker.get("ha_prev"), current)
+            tracker["ha_closed"].append(ha_bar)
+            tracker["ha_prev"] = ha_bar
+            closed_bar = current
+
+            ha_dir = "call" if ha_bar["close"] > ha_bar["open"] else ("put" if ha_bar["close"] < ha_bar["open"] else "flat")
+            tracker.setdefault("ha_dir_history", deque(maxlen=STREAK_HISTORY_LEN)).append(ha_dir)
+
+        tracker["current"] = {"start": bucket_start, "open": price, "high": price, "low": price, "close": price}
+        tracker["current_ticks"] = [(tick_time, price)]
+    else:
+        current["high"] = max(current["high"], price)
+        current["low"] = min(current["low"], price)
+        current["close"] = price
+        ticks = tracker.setdefault("current_ticks", [])
+        ticks.append((tick_time, price))
+        if len(ticks) > TICK_HISTORY_CAP:
+            del ticks[: len(ticks) - TICK_HISTORY_CAP]
+
+    return closed_bar
+
+
 def on_live_tick(data):
     """
     Persistent callback registered via client.subscribe_symbol_stream().
@@ -1143,15 +2082,15 @@ def on_live_tick(data):
     Confirmed wire format from the library's _on_json_data dispatch is a flat
     dict per tick: {"asset": ..., "time": ..., "price": ...}.
 
-    Unlike the tick-buffer approach in the z-score engines, this builds a
-    real OHLC bar from the incoming tick stream, for whichever ONE timeframe
-    is currently active (state["chart_tf"]) — set via the UI, same idea as
-    switching asset. Only that single timeframe is tracked; switching it
-    mid-session starts a fresh bar under the new interval. Each asset keeps
-    its own current (still-forming) bar and a short history of CLOSED bars.
-    A bar only ever gets added to that history once its time window has
-    actually elapsed — nothing here is ever evaluated while still forming,
-    which is what avoids the repainting problem discussed for ZigZag.
+    Builds TWO real OHLC bars from the incoming tick stream per asset: the
+    trade timeframe (state["chart_tf"], as before) and a higher timeframe
+    used only for trend confirmation (see HTF_MULTIPLIER above) — both also
+    get their Heikin-Ashi equivalent computed the moment they close. Each
+    asset keeps its own current (still-forming) bar and a short history of
+    CLOSED bars, per tracker. A bar only ever gets added to that history
+    once its time window has actually elapsed — nothing here is ever
+    evaluated while still forming, which is what avoids the repainting
+    problem discussed for ZigZag.
     """
     global state
     try:
@@ -1172,57 +2111,40 @@ def on_live_tick(data):
                 status_log.info("Trial expired — bot stopped")
 
         tf = state.get("chart_tf", 5)
-        tf_state = state["bar_tracker"].setdefault(asset_name, {"tf": tf, "current": None, "closed": deque(maxlen=3)})
+        htf = _htf_seconds_for(tf)
 
-        # If the active timeframe changed since this asset's tracker was
-        # created, reset it — bars built under the old interval aren't
-        # valid under the new one.
-        if tf_state.get("tf") != tf:
-            tf_state["tf"] = tf
-            tf_state["current"] = None
-            tf_state["closed"].clear()
+        tf_state = state["bar_tracker"].setdefault(
+            asset_name, {"tf": tf, "current": None, "closed": deque(maxlen=3), "ha_closed": deque(maxlen=3), "ha_prev": None}
+        )
+        htf_state = state["bar_tracker_htf"].setdefault(
+            asset_name, {"tf": htf, "current": None, "closed": deque(maxlen=3), "ha_closed": deque(maxlen=3), "ha_prev": None}
+        )
 
-        bucket_start = int(tick_time // tf) * tf
-        current = tf_state["current"]
+        closed_bar = _advance_bar_tracker(tf_state, tf, price, tick_time)
+        _advance_bar_tracker(htf_state, htf, price, tick_time)
 
-        if current is None or current["start"] != bucket_start:
-            # The previous bar's time window has elapsed — it's now closed
-            # and safe to evaluate. Push it into history before starting
-            # the new one.
-            if current is not None:
-                tf_state["closed"].append(current)
-
-                # Continuous correlation watch — only for the asset
-                # actually being traded right now (not its companions,
-                # which also flow through this same callback), and only
-                # when it has configured companions at all. See
-                # log_correlation_watch() for why this logs every bar
-                # close instead of only at trade-signal moments.
-                if asset_name == state.get("active_asset"):
-                    watch_companions = get_correlation_companions(asset_name)
-                    if watch_companions:
-                        bar_bullish = current["close"] > current["open"]
-                        bar_bearish = current["close"] < current["open"]
-                        if bar_bullish or bar_bearish:  # skip perfectly flat bars
-                            primary_direction = "call" if bar_bullish else "put"
-                            watch_result = check_correlation_agreements(watch_companions, primary_direction)
-                            log_correlation_watch({
-                                "timestamp": tick_time,
-                                "primary_asset": asset_name,
-                                "bar_open": current["open"], "bar_high": current["high"],
-                                "bar_low": current["low"], "bar_close": current["close"],
-                                "primary_bar_direction": primary_direction,
-                                **watch_result,
-                            })
-
-            tf_state["current"] = {
-                "start": bucket_start,
-                "open": price, "high": price, "low": price, "close": price,
-            }
-        else:
-            current["high"]  = max(current["high"], price)
-            current["low"]   = min(current["low"], price)
-            current["close"] = price
+        if closed_bar is not None:
+            # Continuous correlation watch — only for the asset actually
+            # being traded right now (not its companions, which also flow
+            # through this same callback), and only when it has configured
+            # companions at all. See log_correlation_watch() for why this
+            # logs every bar close instead of only at trade-signal moments.
+            if asset_name == state.get("active_asset"):
+                watch_companions = get_correlation_companions(asset_name)
+                if watch_companions:
+                    bar_bullish = closed_bar["close"] > closed_bar["open"]
+                    bar_bearish = closed_bar["close"] < closed_bar["open"]
+                    if bar_bullish or bar_bearish:  # skip perfectly flat bars
+                        primary_direction = "call" if bar_bullish else "put"
+                        watch_result = check_correlation_agreements(watch_companions, primary_direction)
+                        log_correlation_watch({
+                            "timestamp": tick_time,
+                            "primary_asset": asset_name,
+                            "bar_open": closed_bar["open"], "bar_high": closed_bar["high"],
+                            "bar_low": closed_bar["low"], "bar_close": closed_bar["close"],
+                            "primary_bar_direction": primary_direction,
+                            **watch_result,
+                        })
     except Exception as e:
         logging.debug(f"on_live_tick parse failed: {e}")
 
@@ -1262,6 +2184,126 @@ def check_bar_pattern(asset_name):
     if is_short:
         return "put", bar0["start"]
     return None, bar0["start"]
+
+
+def check_bar_pattern_ha(asset_name):
+    """
+    Same two-bar continuation test as check_bar_pattern() above, but
+    evaluated on Heikin-Ashi bars instead of raw OHLC — this is now the
+    PRIMARY entry signal (check_bar_pattern() is kept only so the old
+    raw-bar approach can still be reasoned about/compared against, it's no
+    longer called from the trading loop). HA's own smoothing is the point:
+    a raw bar can flip color on noise alone, which is exactly what made the
+    old approach's real win rate read so close to a coin flip.
+    """
+    tf_state = state.get("bar_tracker", {}).get(asset_name)
+    if not tf_state:
+        return None, None
+
+    closed = tf_state.get("ha_closed")
+    if not closed or len(closed) < 2:
+        return None, None
+
+    bar0, bar1 = closed[-1], closed[-2]
+
+    is_long = (bar0["high"] >= bar1["high"] and bar0["low"] >= bar1["low"]
+               and bar0["close"] > bar0["open"] and bar1["close"] > bar1["open"])
+    is_short = (bar0["high"] <= bar1["high"] and bar0["low"] <= bar1["low"]
+                and bar0["close"] < bar0["open"] and bar1["close"] < bar1["open"])
+
+    if is_long:
+        return "call", bar0["start"]
+    if is_short:
+        return "put", bar0["start"]
+    return None, bar0["start"]
+
+
+def get_htf_bias(asset_name):
+    """
+    Higher-timeframe trend read, from that timeframe's own latest CLOSED
+    Heikin-Ashi bar — HA's smoothing means even a single HA bar's color is
+    a meaningfully more reliable trend read than one raw candle would be.
+    Returns "call", "put", or None.
+
+    None means "no opinion yet" (not enough higher-timeframe history —
+    e.g. right after starting, or right after switching asset/timeframe),
+    NOT "disagree". The caller treats None as non-blocking, the same way
+    the correlation-watch feature's "insufficient_data" verdict doesn't
+    block a trade either — a filter that's actually just missing data
+    shouldn't masquerade as a real veto.
+    """
+    tracker = state.get("bar_tracker_htf", {}).get(asset_name)
+    if not tracker or not tracker.get("ha_closed"):
+        return None
+    last = tracker["ha_closed"][-1]
+    if last["close"] > last["open"]:
+        return "call"
+    if last["close"] < last["open"]:
+        return "put"
+    return None
+
+
+def _body_ratio(bar):
+    """How decisively a bar closed — its body as a fraction of its own full
+    high-low range (0 = pure doji/wick, 1 = closed exactly at the extreme).
+    Shadow-logged only (bar0_body_ratio/bar1_body_ratio in signal_log.csv),
+    following up on the one real lead found in Joe's Dec 20 data: moderate
+    closes won more than very strong or very weak ones there (174 trades —
+    too thin to trust yet, which is exactly why this gets logged on every
+    signal going forward instead of acted on)."""
+    rng = bar["high"] - bar["low"]
+    if rng <= 0:
+        return 0.0
+    return round(abs(bar["close"] - bar["open"]) / rng, 4)
+
+
+def get_payout_trend(asset_name, lookback_sec=PAYOUT_TREND_LOOKBACK_SEC):
+    """
+    Current payout plus how it's moved over the last `lookback_sec` —
+    PocketOption's payout % reflects its own internal risk model for that
+    asset, so a shift in it isn't random. payout_monitor() is what fills
+    state["payout_history"]; this just reads it back. Shadow-logged only
+    (payout_now/payout_trend_30s in signal_log.csv) — min_payout pass/fail
+    still uses the instant value exactly as before, this never gates
+    anything on its own. Returns (None, None) if there's no history yet.
+    """
+    hist = state.get("payout_history", {}).get(asset_name)
+    if not hist:
+        return None, None
+    now = time.time()
+    current = hist[-1][1]
+    baseline = hist[0][1]
+    for t, p in hist:
+        if now - t <= lookback_sec:
+            baseline = p
+            break
+    return current, round(current - baseline, 2)
+
+
+def get_ha_streak(asset_name):
+    """
+    Length of the current run of consecutive closed HA bars (trade
+    timeframe) in the same direction, ending at the most recent closed bar
+    — e.g. 4 if the last 4 HA bars in a row all closed call. Shadow-logged
+    only (streak_len/streak_dir in signal_log.csv) so a future CSV pull can
+    check, per asset, whether a long streak tends to continue or revert
+    there — instead of assuming every asset behaves the same way. Never
+    gates a trade. Returns (0, None) if there's no direction history yet.
+    """
+    tracker = state.get("bar_tracker", {}).get(asset_name)
+    hist = tracker.get("ha_dir_history") if tracker else None
+    if not hist:
+        return 0, None
+    last_dir = hist[-1]
+    if last_dir == "flat":
+        return 0, "flat"
+    streak = 0
+    for d in reversed(hist):
+        if d == last_dir:
+            streak += 1
+        else:
+            break
+    return streak, last_dir
 
 
 # --- SHADOW MULTI-PAIR CORRELATION CHECK (added 2026-12-14) ---
@@ -1327,13 +2369,22 @@ CORRELATION_PAIRS = {
 
 
 def get_correlation_companions(asset_name):
-    """Returns a list of (companion_asset, relationship) tuples for a real
-    pair with known companions, or [] for anything else (OTC assets
-    included — looked up by exact key, and no OTC asset is a key in
-    CORRELATION_PAIRS)."""
-    if "_otc" in str(asset_name).lower():
-        return []
-    return CORRELATION_PAIRS.get(asset_name, [])
+    """Returns a list of (companion_asset, relationship) tuples: the
+    hand-picked CORRELATION_PAIRS entries for a real pair (unchanged,
+    still [] for any OTC asset — we're not guessing relationships for
+    those), PLUS — for ANY asset, OTC included — a broker-STATED linked
+    companion if PocketOption's own asset-info cache has one (relationship
+    "linked"; see get_broker_linked_companion()). The "linked" entry is
+    shadow-logged the same as everything else but deliberately never
+    scored toward corr_overall_verdict (see check_correlation_agreements)
+    since we don't know its sign, only that the broker says it exists."""
+    companions = []
+    if "_otc" not in str(asset_name).lower():
+        companions.extend(CORRELATION_PAIRS.get(asset_name, []))
+    linked = get_broker_linked_companion(asset_name)
+    if linked and linked not in (c for c, _rel in companions):
+        companions.append((linked, "linked"))
+    return companions
 
 
 def check_correlation_agreements(companions, primary_signal):
@@ -1383,9 +2434,27 @@ def check_correlation_agreements(companions, primary_signal):
     total_agree = 0
 
     for companion_asset, relationship in companions:
-        sign = "+" if relationship == "positive" else "-"
         tf_state = state.get("bar_tracker", {}).get(companion_asset)
         closed_bars = list(tf_state["closed"])[-3:] if (tf_state and tf_state.get("closed")) else []
+
+        if relationship == "linked":
+            # Broker-STATED link, sign unknown — log the raw same/opposite
+            # match only, never score it toward corr_overall_verdict. See
+            # get_broker_linked_companion()'s comment for why.
+            if len(closed_bars) < 2:
+                detail_parts.append(f"{companion_asset}~:insufficient_data")
+                continue
+            primary_bullish = (primary_signal == "call")
+            same_count = 0
+            for bar in closed_bars:
+                bar_bullish = bar["close"] > bar["open"]
+                bar_bearish = bar["close"] < bar["open"]
+                if (primary_bullish and bar_bullish) or (not primary_bullish and bar_bearish):
+                    same_count += 1
+            detail_parts.append(f"{companion_asset}~:same({same_count}/{len(closed_bars)})")
+            continue
+
+        sign = "+" if relationship == "positive" else "-"
 
         if len(closed_bars) < 2:
             detail_parts.append(f"{companion_asset}{sign}:insufficient_data")
@@ -1426,8 +2495,17 @@ SIGNAL_LOG_PATH = "signal_log.csv"
 _SIGNAL_LOG_FIELDS = [
     "timestamp", "asset", "timeframe", "direction", "stake", "trade_id",
     "outcome", "net_profit", "step",
+    # Heikin-Ashi bars — what the entry signal is actually based on
+    # (added 2026-12-22, replacing raw-bar pattern-following).
     "bar0_open", "bar0_high", "bar0_low", "bar0_close",
     "bar1_open", "bar1_high", "bar1_low", "bar1_close",
+    # Raw OHLC bars, kept alongside for comparing old vs. new.
+    "raw_bar0_open", "raw_bar0_high", "raw_bar0_low", "raw_bar0_close",
+    "raw_bar1_open", "raw_bar1_high", "raw_bar1_low", "raw_bar1_close",
+    # Multi-timeframe confirmation — the higher timeframe used, its bias,
+    # and whether it agreed, disagreed (never reaches here — those trades
+    # are suppressed before firing) or had insufficient history yet.
+    "htf_seconds", "htf_bias", "htf_agreement",
     # --- SHADOW MULTI-PAIR CORRELATION LOGGING (added 2026-12-14) ---
     # Pure logging, never gates a trade. Records what a correlation-based
     # confirmation filter WOULD have said at the moment each real signal
@@ -1437,6 +2515,16 @@ _SIGNAL_LOG_FIELDS = [
     # only for now, per explicit instruction — OTC pricing isn't confirmed
     # to preserve real interbank correlation relationships.
     "corr_details", "corr_total_checked", "corr_total_agree", "corr_overall_verdict",
+    # --- SHADOW "HIDDEN NUMBER" LEADING-INDICATOR LOGGING (added 2026-12-23) ---
+    # None of these gate a trade. See the comment block above HTF_MULTIPLIER
+    # for what each one is and why it was picked.
+    "bar0_body_ratio", "bar1_body_ratio",
+    "bar0_tick_count", "bar0_decel_ratio", "bar0_reversal_count",
+    "payout_now", "payout_trend_30s",
+    "streak_len", "streak_dir",
+    "bar0_vol_regime_ratio",
+    # --- Asset-info fields (added 2026-12-24) ---
+    "asset_tradable", "asset_type", "asset_allowed_expiries", "duration_allowed",
 ]
 
 
@@ -1514,6 +2602,15 @@ def ensure_asset_accepted(asset):
     return False
 
 
+RECONNECT_COOLDOWN_SEC = 5  # No new order within this many seconds of a reconnect —
+                             # see rebuild_connection()'s "reconnected_at" stamp for why:
+                             # a freshly reconnected client can report connected=True
+                             # before the broker-side session is genuinely settled, and
+                             # that's the likeliest window for an order to get a local
+                             # "success" that never actually registers on PocketOption's
+                             # own page (which is exactly what prompted this).
+
+
 async def place_new_order(asset, stake, direction, meta=None):
     """An unblocked, production-grade execution hand.
 
@@ -1521,23 +2618,42 @@ async def place_new_order(asset, stake, direction, meta=None):
     loop can continue running.
     """
     global state
-    
+
     # 1. Structural activity guardrail
-    if state.get("is_paused") or not state.get("is_running"): 
+    if state.get("is_paused") or not state.get("is_running"):
         return "BLOCKED"
-    
+
+    # 1b. RECONNECT COOLDOWN — refuse to fire right after the connection
+    # just came back up, until it's had a few seconds to actually settle.
+    since_reconnect = time.time() - state.get("reconnected_at", 0)
+    if since_reconnect < RECONNECT_COOLDOWN_SEC:
+        wait_left = RECONNECT_COOLDOWN_SEC - since_reconnect
+        logging.info(f"⏳ RECONNECT COOLDOWN: holding off {wait_left:.1f}s more before trading on this freshly reconnected session.")
+        return "RECONNECT_COOLDOWN"
+
     target_asset = format_asset(asset)
     api_dir = "call" if str(direction).lower() in ["call", "buy", "up"] else "put"
     
     try:
-        # 2. Extract account snapshot cleanly
-        account_info = await state["client"].get_balance()
-        if hasattr(account_info, 'balance'):
-            state["pre_trade_balance"] = float(account_info.balance)
-        elif isinstance(account_info, dict):
-            state["pre_trade_balance"] = float(account_info.get("balance", 0) or account_info.get("data", {}).get("balance", 0))
+        # 2. Extract account snapshot — prefers the background-refreshed
+        # cache (see balance_refresher()) so this doesn't cost its own live
+        # network round-trip right as a signal is about to become an order;
+        # that round-trip was real, measurable delay sitting directly
+        # between the signal firing and the order landing. Falls back to a
+        # fresh live fetch only if the cache is missing or has gone stale
+        # (BALANCE_CACHE_MAX_AGE_SEC), so the real-funds guardrail right
+        # below is never trusting data older than that either way.
+        cache_age = time.time() - state.get("cached_balance_time", 0)
+        if state.get("cached_balance") is not None and cache_age <= BALANCE_CACHE_MAX_AGE_SEC:
+            state["pre_trade_balance"] = state["cached_balance"]
         else:
-            state["pre_trade_balance"] = float(account_info)
+            account_info = await state["client"].get_balance()
+            if hasattr(account_info, 'balance'):
+                state["pre_trade_balance"] = float(account_info.balance)
+            elif isinstance(account_info, dict):
+                state["pre_trade_balance"] = float(account_info.get("balance", 0) or account_info.get("data", {}).get("balance", 0))
+            else:
+                state["pre_trade_balance"] = float(account_info)
 
         logging.info(f"🎯 EXOTIC EXECUTION: {api_dir.upper()} | {target_asset} | ${stake:.2f}")
 
@@ -1587,11 +2703,28 @@ async def place_new_order(asset, stake, direction, meta=None):
         if refusal:
             code = refusal["error"]
             hint = {"IncorrectExpTime": f"{target_asset} does not offer a {state.get('duration')}s expiry. "
-                                        "Change EXP (S) to an expiry this asset allows."}.get(code, "")
+                                        "Change EXP (S) to an expiry this asset allows.",
+                    "IncorrectOpenTime": "The order landed too close to this short expiry's own tick boundary — "
+                                         "a timing issue, not a sign the asset stopped being tradable. See "
+                                         "balance_refresher()/the cached-balance read in place_new_order() for "
+                                         "the fix aimed at this (skips the live balance round-trip that was "
+                                         "adding to the delay between the signal and the order being sent)."
+                    }.get(code, "")
             state["refusals_in_row"] = state.get("refusals_in_row", 0) + 1
             logging.error(f"🚫 ORDER REFUSED BY POCKETOPTION: {code} | {target_asset} | ${stake:.2f}. {hint} "
                           f"(no trade was placed; ladder unchanged; refusal {state['refusals_in_row']} in a row)")
             state["is_trading"] = False
+            log_activity(f"ORDER REFUSED ({state['refusals_in_row']}/3): {code} on {target_asset}", category="refusal", asset=target_asset)
+            # Visible on the panel from the 1st refusal, not just the 3rd —
+            # this is its own dedicated field (not the alerts[] popup list,
+            # since a popup for every single refusal would be too noisy and
+            # isn't what was asked for). The content script shows/clears this
+            # as a small banner; it's cleared below on the next successful
+            # placement, and on every fresh SYNC.
+            state["last_refusal"] = {
+                "time": time.time(), "code": code, "hint": hint,
+                "count": state["refusals_in_row"], "asset": target_asset
+            }
             if state["refusals_in_row"] >= 3:
                 msg = f"🛑 STOPPED: PocketOption refused 3 orders in a row ({code}). {hint}"
                 logging.error(msg)
@@ -1618,6 +2751,7 @@ async def place_new_order(asset, stake, direction, meta=None):
             
         logging.info(f"✅ ORDER PLACED: ID {trade_id}. Tracking initialized in background...")
         state["refusals_in_row"] = 0
+        state["last_refusal"] = None
 
         # Record this trade on disk so its result can still be recovered if the
         # bot loses track of it (blackout, sleep, crash, long disconnect).
@@ -1752,18 +2886,25 @@ async def background_order_watchdog(trade_id, stake, meta=None):
             net = state["last_raw_payout"] - stake
             logging.info(f"💰 CONTRACT RESOLVED [WIN] | ID: {trade_id} | Net: +${net:.2f}")
             status_log.info("Trade won")
+            log_activity(f"WIN on {meta.get('asset', state.get('active_asset'))} — net +${net:.2f}",
+                         category="trade", asset=meta.get('asset', state.get('active_asset')), cycle=state.get("trade_cycle_id", 0))
             _update_asset_stats("wins")
             log_trade_csv({**meta, "timestamp": time.time(), "stake": stake,
                            "trade_id": trade_id, "outcome": "WIN", "net_profit": net})
             state["current_step"] = 0
             state["consecutive_losses"] = 0   # reset streak on win
+            state["trade_cycle_id"] = state.get("trade_cycle_id", 0) + 1
+            smart_stake_on_reset_win()
         else:
             # Stake already deducted when trade fired — do NOT deduct again here.
             # Only increment the step and streak counters.
             state["current_step"] += 1
             state["consecutive_losses"] = state.get("consecutive_losses", 0) + 1
+            state["smart_stake_cycle_loss"] = state.get("smart_stake_cycle_loss", 0.0) + stake
             logging.info(f"📉 CONTRACT RESOLVED [LOSS] | ID: {trade_id} | Net: -${stake:.2f} | Now on Step {state['current_step']} | Streak: {state['consecutive_losses']}")
             status_log.info("Trade lost")
+            log_activity(f"LOSS on {meta.get('asset', state.get('active_asset'))} — now Step {state['current_step']} (streak {state['consecutive_losses']})",
+                         category="trade", asset=meta.get('asset', state.get('active_asset')), cycle=state.get("trade_cycle_id", 0))
             _update_asset_stats("losses")
             log_trade_csv({**meta, "timestamp": time.time(), "stake": stake,
                            "trade_id": trade_id, "outcome": "LOSS", "net_profit": -stake})
@@ -1844,8 +2985,12 @@ async def background_order_watchdog(trade_id, stake, meta=None):
                 state["daily_profit"] += profit_delta
                 logging.info(f"💰 FALLBACK DETECTED: [WIN] for ID {trade_id} | Net: +${profit_delta:.2f}")
                 status_log.info("Trade won")
+                log_activity(f"WIN on {asset_name or state.get('active_asset')} — net +${profit_delta:.2f}",
+                             category="trade", asset=asset_name, cycle=state.get("trade_cycle_id", 0))
                 state["current_step"] = 0
                 state["consecutive_losses"] = 0
+                state["trade_cycle_id"] = state.get("trade_cycle_id", 0) + 1
+                smart_stake_on_reset_win()
                 if asset_name:
                     state.setdefault("asset_stats", {}).setdefault(asset_name, {"wins":0,"losses":0,"draws":0})["wins"] = \
                         state["asset_stats"][asset_name].get("wins",0) + 1
@@ -1853,8 +2998,11 @@ async def background_order_watchdog(trade_id, stake, meta=None):
                 state["daily_profit"] -= stake
                 state["current_step"] += 1
                 state["consecutive_losses"] = state.get("consecutive_losses", 0) + 1
+                state["smart_stake_cycle_loss"] = state.get("smart_stake_cycle_loss", 0.0) + stake
                 logging.info(f"📉 FALLBACK DETECTED: [LOSS] for ID {trade_id} | Net: -${stake:.2f} | Now on Step {state['current_step']} | Streak: {state['consecutive_losses']}")
                 status_log.info("Trade lost")
+                log_activity(f"LOSS on {asset_name or state.get('active_asset')} — now Step {state['current_step']} (streak {state['consecutive_losses']})",
+                             category="trade", asset=asset_name, cycle=state.get("trade_cycle_id", 0))
                 if asset_name:
                     state.setdefault("asset_stats", {}).setdefault(asset_name, {"wins":0,"losses":0,"draws":0})["losses"] = \
                         state["asset_stats"][asset_name].get("losses",0) + 1
@@ -1920,12 +3068,23 @@ async def strategy_loop():
             continue
         target_announced = False   # Back under target (e.g. after a new SYNC) — announce again next time it's reached
 
-        if (state.get("is_running") and 
-            not state.get("is_paused") and 
-            state.get("client") and 
-            state["client"].is_connected and 
+        # SMART STAKE SETUP GATE — if the toggle is on but Affirm hasn't
+        # actually locked in valid numbers yet, the bot must NOT trade at
+        # all. Without this, a fresh SYNC with the toggle on would otherwise
+        # fall straight through to the plain multiplier-chain stake
+        # computation (using whatever Base Stake/multipliers were already
+        # sitting in those boxes) and could start firing real trades before
+        # the questionnaire is even filled in, let alone Affirmed. Held here
+        # until smart_stake_affirmed is True (or the toggle is turned off).
+        smart_stake_awaiting_setup = state.get("smart_stake_enabled") and not state.get("smart_stake_affirmed")
+
+        if (state.get("is_running") and
+            not state.get("is_paused") and
+            not smart_stake_awaiting_setup and
+            state.get("client") and
+            state["client"].is_connected and
             not state.get("is_trading")):
-            
+
             try:
                 asset_str = format_asset(state["active_asset"])
                 chart_tf = state.get("chart_tf", 5)
@@ -1949,8 +3108,12 @@ async def strategy_loop():
                     if int(asyncio.get_event_loop().time()) % 10 == 0:
                         source = "content script" if content_is_fresh else "WebSocket"
                         logging.warning(f"⏸️ PAYOUT PAUSE: {asset_str} at {checked_payout}% (Requires {min_payout}%, source: {source})")
+                    if not state.get("_payout_pause_logged"):
+                        log_activity(f"PAUSED on {asset_str} — payout {checked_payout}% below your {min_payout}% minimum", category="pause_state", asset=asset_str)
+                        state["_payout_pause_logged"] = True
                     await asyncio.sleep(1)
                     continue
+                state["_payout_pause_logged"] = False
 
                 # ASSET/TIMEFRAME SWITCH: resubscribe whenever either the
                 # active asset OR the active timeframe changes — same idea
@@ -1969,6 +3132,18 @@ async def strategy_loop():
                     except Exception as e:
                         logging.error(f"⚠️ Subscription Failed: {e}")
                         last_requested_asset = None  # Retry next loop
+
+                        # Data point for the Friday weekend-close estimate: if this
+                        # is a real (non-OTC) pair failing to subscribe on a Friday,
+                        # log the exact UTC moment — this is how "~21:00 UTC" gets
+                        # confirmed or corrected across more Fridays, instead of
+                        # staying a one-off guess from a single observed log.
+                        if datetime.datetime.utcnow().weekday() == 4 and "_otc" not in asset_str.lower():
+                            closure_msg = (f"🗒️ REAL PAIR CLOSURE OBSERVED: {asset_str} failed to subscribe "
+                                           f"on a Friday at {datetime.datetime.utcnow().strftime('%H:%M:%S')} UTC — "
+                                           f"likely the weekend close.")
+                            logging.warning(closure_msg)
+                            log_activity(closure_msg, category="misc", asset=asset_str)
 
                     # Shadow correlation companions — real pairs only (see
                     # CORRELATION_PAIRS). An asset can now have SEVERAL
@@ -1999,7 +3174,65 @@ async def strategy_loop():
                     current_time = asyncio.get_event_loop().time()
 
                     # --- BRAIN CENTER: SHIFT-BY-1 MARTINGALE ARITHMETIC ---
-                    if state["current_step"] == 0:
+                    smart_active = state.get("smart_stake_enabled") and state.get("smart_stake_affirmed")
+
+                    if smart_active:
+                        # --- SMART STAKE STAKE COMPUTATION ---
+                        ss_levels = state["smart_stake_levels"]
+                        ss_step = state["current_step"]
+
+                        if ss_step >= ss_levels:
+                            state["is_running"] = False
+                            alert_msg = (f"🛑 MAX LEVELS REACHED (Smart Stake): Lost on Step {ss_step}. "
+                                         f"All {ss_levels} levels used. Bot stopped.")
+                            state["alerts"].append(alert_msg)
+                            logging.warning(alert_msg)
+                            status_log.info("Stopped: Smart Stake levels exhausted")
+                            await asyncio.sleep(1)
+                            continue
+
+                        ss_base = state["smart_stake_locked_base"]
+                        ss_min_payout = state["smart_stake_locked_min_payout"]
+                        ss_offsets = state.get("smart_stake_offsets", [])
+
+                        if ss_step == 0:
+                            stake = round(ss_base, 2)
+                            ss_stakes_preview, _ = smart_stake_worst_case(ss_base, ss_levels, ss_offsets, ss_min_payout)
+                        elif state["smart_stake_mode"] == "FIXED":
+                            ss_stakes_preview, _ = smart_stake_worst_case(ss_base, ss_levels, ss_offsets, ss_min_payout)
+                            stake = ss_stakes_preview[ss_step]
+                        else:
+                            # LIVE LADDER: recalculated per trade, using the real live
+                            # payout right now (never below the locked Minimum Payout,
+                            # since auto-switch never lets live payout fall under it —
+                            # that's what makes this always <= the worst-case ceiling).
+                            live_payout = max(float(checked_payout), float(ss_min_payout))
+                            prior_loss = state.get("smart_stake_cycle_loss", 0.0)
+                            idx = ss_step - 1
+                            target_pct = SMART_STAKE_STANDARD_PCT[idx] + (ss_offsets[idx] if idx < len(ss_offsets) else 0.0)
+                            target_pct = max(target_pct, -99.0)
+                            stake = round((prior_loss * (1.0 + target_pct / 100.0)) / (live_payout / 100.0), 2)
+                            # Deeper, not-yet-reached steps stay on the safe
+                            # ceiling (their payout is unknown and unknowable
+                            # yet) — but THIS step (the one about to fire) is
+                            # swapped in with the live-adjusted number, so the
+                            # box showing it updates live as payout moves:
+                            # higher live payout -> less money needed -> a
+                            # smaller ratio here, and nothing changes at all
+                            # if payout hasn't moved. Only the current/next
+                            # boxes are affected by this swap (current is the
+                            # ratio INTO this step; next is the ratio OUT of
+                            # it, which shifts a little too since its
+                            # denominator just changed) — every step beyond
+                            # that is still ceiling-to-ceiling, untouched.
+                            ss_stakes_preview, _ = smart_stake_worst_case(ss_base, ss_levels, ss_offsets, ss_min_payout)
+                            if ss_step < len(ss_stakes_preview):
+                                ss_stakes_preview[ss_step] = stake
+
+                        state["smart_stake_stakes"] = ss_stakes_preview
+                        state["multipliers"] = smart_stake_display_multipliers(ss_levels, ss_stakes_preview)
+
+                    elif state["current_step"] == 0:
                         stake = round(state["base_amount"], 2)
                     else:
                         stake = round(float(state["base_amount"]), 2)
@@ -2020,6 +3253,24 @@ async def strategy_loop():
                             except:
                                 pass
 
+                    # --- STAKE RANGE GUARD ($1 min / $20,000 max) ---
+                    # Base Stake was already checked at SYNC, but a deep
+                    # martingale ladder can still climb past PocketOption's
+                    # own ceiling (or, with an odd fractional multiplier,
+                    # round down under the floor) — checked fresh on every
+                    # computed step so a trade is never sent that PocketOption
+                    # would refuse anyway.
+                    if not (MIN_STAKE <= stake <= MAX_STAKE):
+                        state["is_running"] = False
+                        alert_msg = (f"🛑 STOPPED: Step {state['current_step'] + 1}'s stake (${stake:.2f}) "
+                                     f"falls outside PocketOption's ${MIN_STAKE:.0f}-${MAX_STAKE:,.0f} allowed "
+                                     f"range. Adjust Base Stake or the multipliers so no step goes past that.")
+                        state["alerts"].append(alert_msg)
+                        logging.warning(alert_msg)
+                        status_log.info(f"Stopped: stake ${stake:.2f} outside ${MIN_STAKE:.0f}-${MAX_STAKE:,.0f} range")
+                        await asyncio.sleep(1)
+                        continue
+
                     state["current_stake"] = stake
 
                     # -----------------------------------------------------------
@@ -2037,27 +3288,62 @@ async def strategy_loop():
                     in_cooldown = (current_time - state.get("last_trade_time", 0)) <= 15
 
                     # -----------------------------------------------------------
-                    # BAR PATTERN CHECK — the single active asset/timeframe
-                    # only. Tracks the start-time of the last bar already
-                    # evaluated, so a closed bar is only ever checked once —
-                    # but if the pattern is still true on the NEXT closed
-                    # bar (a genuinely new event), it fires again.
+                    # ENTRY CHECK — Heikin-Ashi two-bar continuation on the
+                    # trade timeframe, gated by multi-timeframe confirmation
+                    # (see check_bar_pattern_ha() / get_htf_bias() above for
+                    # why: raw-bar pattern-following measured out close to a
+                    # coin flip, so the lower-timeframe signal is now only
+                    # acted on if the higher timeframe's own trend agrees).
+                    # Still only the single active asset/timeframe. Tracks
+                    # the start-time of the last bar already evaluated, so a
+                    # closed bar is only ever checked once — but if the
+                    # pattern is still true on the NEXT closed bar (a
+                    # genuinely new event), it fires again.
                     # -----------------------------------------------------------
                     if not in_cooldown and not state.get("is_paused"):
-                        signal, bar0_start = check_bar_pattern(asset_str)
+                        raw_signal, bar0_start = check_bar_pattern_ha(asset_str)
                         last_seen = state["last_processed_bar"].get(asset_str)
 
                         if bar0_start is not None and bar0_start != last_seen:
                             state["last_processed_bar"][asset_str] = bar0_start
 
+                            signal = None
+                            htf_bias = None
+                            htf_agreement = "n/a"
+                            if raw_signal:
+                                htf_bias = get_htf_bias(asset_str)
+                                if htf_bias is None:
+                                    # Higher timeframe doesn't have enough
+                                    # history yet to have an opinion — don't
+                                    # let a missing filter masquerade as a
+                                    # veto, same reasoning as the
+                                    # correlation-watch "insufficient_data"
+                                    # case. Let the lower-timeframe signal
+                                    # through, but mark it so this is visible
+                                    # in signal_log.csv afterward.
+                                    signal = raw_signal
+                                    htf_agreement = "insufficient_data"
+                                elif htf_bias == raw_signal:
+                                    signal = raw_signal
+                                    htf_agreement = "agree"
+                                else:
+                                    signal = None
+                                    htf_agreement = "disagree"
+                                    logging.info(
+                                        f"🔎 HTF FILTER: suppressed {raw_signal.upper()} on {asset_str} "
+                                        f"— higher-timeframe ({_htf_seconds_for(chart_tf)}s) bias is {htf_bias.upper()}"
+                                    )
+
                             if signal:
                                 tf_state = state["bar_tracker"][asset_str]
-                                bar0, bar1 = tf_state["closed"][-1], tf_state["closed"][-2]
+                                ha_bar0, ha_bar1 = tf_state["ha_closed"][-1], tf_state["ha_closed"][-2]
+                                raw_bar0, raw_bar1 = tf_state["closed"][-1], tf_state["closed"][-2]
 
                                 state["last_trade_time"] = current_time
                                 state["is_trading"] = True
 
-                                logging.info(f"🎯 SIGNAL: {signal.upper()} | {chart_tf}s bar | {state.get('duration', chart_tf)}s expiry | Level: {state['current_step'] + 1} | Stake: ${stake}")
+                                logging.info(f"🎯 SIGNAL: {signal.upper()} | {chart_tf}s HA bar (HTF {htf_agreement}) | {state.get('duration', chart_tf)}s expiry | Level: {state['current_step'] + 1} | Stake: ${stake}")
+                                log_activity(f"TRADE FIRED: {signal.upper()} on {asset_str} — Step {state['current_step'] + 1}, ${stake}", category="trade", asset=asset_str, cycle=state.get("trade_cycle_id", 0))
 
                                 state["daily_profit"] -= stake
 
@@ -2073,14 +3359,61 @@ async def strategy_loop():
                                         f"[{corr_result['corr_details']}]"
                                     )
 
+                                # Shadow "hidden number" leading-indicator logging — see the
+                                # comment block above HTF_MULTIPLIER for what each one is.
+                                # None of these gate this trade either.
+                                tick_stats0 = raw_bar0.get("tick_stats", {}) or {}
+                                payout_now, payout_trend_30s = get_payout_trend(asset_str)
+                                streak_len, streak_dir = get_ha_streak(asset_str)
+                                asset_tradable, asset_expirations, asset_type = get_asset_tradability_info(asset_str)
+                                duration_allowed = (
+                                    (state.get("duration") in asset_expirations) if asset_expirations else ""
+                                )
+                                if asset_tradable is not None and not asset_tradable:
+                                    logging.warning(
+                                        f"⚠️ ASSET-INFO: broker reports {asset_str} as NOT tradable right now "
+                                        f"(signal still fired — observation only, not gated)."
+                                    )
+
                                 trade_meta = {
                                     "asset": asset_str, "timeframe": chart_tf, "direction": signal,
                                     "step": state["current_step"],
-                                    "bar0_open": bar0["open"], "bar0_high": bar0["high"],
-                                    "bar0_low": bar0["low"],   "bar0_close": bar0["close"],
-                                    "bar1_open": bar1["open"], "bar1_high": bar1["high"],
-                                    "bar1_low": bar1["low"],   "bar1_close": bar1["close"],
+                                    # Heikin-Ashi bars — what the entry signal is actually based on now.
+                                    "bar0_open": ha_bar0["open"], "bar0_high": ha_bar0["high"],
+                                    "bar0_low": ha_bar0["low"],   "bar0_close": ha_bar0["close"],
+                                    "bar1_open": ha_bar1["open"], "bar1_high": ha_bar1["high"],
+                                    "bar1_low": ha_bar1["low"],   "bar1_close": ha_bar1["close"],
+                                    # Raw OHLC bars — kept alongside for comparison against the old approach.
+                                    "raw_bar0_open": raw_bar0["open"], "raw_bar0_high": raw_bar0["high"],
+                                    "raw_bar0_low": raw_bar0["low"],   "raw_bar0_close": raw_bar0["close"],
+                                    "raw_bar1_open": raw_bar1["open"], "raw_bar1_high": raw_bar1["high"],
+                                    "raw_bar1_low": raw_bar1["low"],   "raw_bar1_close": raw_bar1["close"],
+                                    # Multi-timeframe confirmation detail.
+                                    "htf_seconds": _htf_seconds_for(chart_tf),
+                                    "htf_bias": htf_bias or "",
+                                    "htf_agreement": htf_agreement,
                                     **corr_result,
+                                    # --- Shadow leading-indicator fields (added 2026-12-23) ---
+                                    "bar0_body_ratio": _body_ratio(ha_bar0),
+                                    "bar1_body_ratio": _body_ratio(ha_bar1),
+                                    "bar0_tick_count": tick_stats0.get("tick_count", 0),
+                                    "bar0_decel_ratio": tick_stats0.get("decel_ratio", 0.0),
+                                    "bar0_reversal_count": tick_stats0.get("reversal_count", 0),
+                                    "payout_now": payout_now if payout_now is not None else "",
+                                    "payout_trend_30s": payout_trend_30s if payout_trend_30s is not None else "",
+                                    "streak_len": streak_len,
+                                    "streak_dir": streak_dir or "",
+                                    "bar0_vol_regime_ratio": (
+                                        raw_bar0.get("vol_regime_ratio")
+                                        if raw_bar0.get("vol_regime_ratio") is not None else ""
+                                    ),
+                                    # --- Asset-info fields (added 2026-12-24) ---
+                                    "asset_tradable": "" if asset_tradable is None else asset_tradable,
+                                    "asset_type": asset_type or "",
+                                    "asset_allowed_expiries": (
+                                        ",".join(str(x) for x in asset_expirations) if asset_expirations else ""
+                                    ),
+                                    "duration_allowed": duration_allowed,
                                 }
 
                                 placed = await place_new_order(asset_str, stake, signal, meta=trade_meta)
@@ -2196,6 +3529,24 @@ async def handle_request(request):
                                 f"You set {requested_duration}s — this only works on OTC assets."
                 }, status=400)
 
+            # --- STAKE RANGE VALIDATION ($1 min / $20,000 max) ---
+            # PocketOption itself won't accept a stake outside this range, so
+            # this is checked once at SYNC (on Base Stake, the floor every
+            # ladder step starts from) instead of letting the first order get
+            # silently refused later. The ladder's deeper steps are guarded at
+            # runtime too — see MIN_STAKE/MAX_STAKE check in strategy_loop().
+            requested_base = round(float(data.get('base_amount', 1.0)), 3)
+            if requested_base < MIN_STAKE:
+                return web.json_response({
+                    "status": "error",
+                    "message": f"Base Stake (${requested_base:.2f}) is below PocketOption's ${MIN_STAKE:.0f} minimum. Raise it and sync again."
+                }, status=400)
+            if requested_base > MAX_STAKE:
+                return web.json_response({
+                    "status": "error",
+                    "message": f"Base Stake (${requested_base:.2f}) is above PocketOption's ${MAX_STAKE:,.0f} maximum. Lower it and sync again."
+                }, status=400)
+
             status_log.info("Bot active")
             state.update({
                 "active_asset": target_asset,
@@ -2217,12 +3568,37 @@ async def handle_request(request):
                                         # so the panel can show "SYNC FAILED" instead of silently
                                         # looking identical to "haven't synced yet".
                 "current_step": 0,
+                "trade_cycle_id": state.get("trade_cycle_id", 0) + 1,  # Fresh SYNC = a new cycle, ticker starts clean
                 "payout": 100,  # Let payout_monitor() take over immediately after WebSocket connects
-                "alerts": []
+                "alerts": [],
+
+                # --- SMART STAKE: toggle state only, reset every SYNC ---
+                # The toggle just says whether the questionnaire should
+                # appear — it does NOT lock anything in by itself. Locking
+                # happens only via the separate SMART_STAKE_AFFIRM action,
+                # which is why "affirmed" always starts False on a fresh
+                # SYNC even if the toggle is on: Base Stake, Funds to Risk,
+                # Levels and Minimum Payout are all re-entered/re-confirmed
+                # in the questionnaire before anything is actually locked.
+                "smart_stake_enabled": bool(data.get('smart_stake_enabled', False)),
+                "smart_stake_affirmed": False,
+                "smart_stake_levels": 0,
+                "smart_stake_mode": None,
+                "smart_stake_profit_mode": None,
+                "smart_stake_locked_base": None,
+                "smart_stake_locked_funds": None,
+                "smart_stake_locked_min_payout": None,
+                "smart_stake_offsets": [],
+                "smart_stake_stakes": [],
+                "smart_stake_cycle_loss": 0.0,
+                "smart_stake_trimmed_steps": [],
+                "smart_stake_worst_case_total": 0.0,
+                "refusals_in_row": 0,
+                "last_refusal": None,
             })
             state["current_stake"] = state["base_amount"]
-            state["daily_profit"] = 0.0 
-            state["last_bar_time"] = 0 
+            state["daily_profit"] = 0.0
+            state["last_bar_time"] = 0
             # Wipe bar tracking on every fresh SYNC. Without this, a
             # same-asset restart shortly after a STOP left old, stale bars
             # in place, so the very first fresh tick could be evaluated
@@ -2285,6 +3661,32 @@ async def handle_request(request):
                         state["client"] = client
                         state["last_stream_time"] = time.time()
                         state["sync_failed"] = False
+
+                    # --- FUNDS TO RISK vs REAL BALANCE ---
+                    # Checked once per SYNC, now that we actually have a
+                    # connected client to ask for the real balance. Doesn't
+                    # block the session (the per-trade real-funds guardrail
+                    # in place_new_order() already refuses any individual
+                    # trade the account can't cover) — this is just an
+                    # upfront heads-up that the configured Funds to Risk is
+                    # already more than the account actually holds.
+                    try:
+                        acct_info = await client.get_balance()
+                        if hasattr(acct_info, 'balance'):
+                            real_balance = float(acct_info.balance)
+                        elif isinstance(acct_info, dict):
+                            real_balance = float(acct_info.get("balance", 0) or acct_info.get("data", {}).get("balance", 0))
+                        else:
+                            real_balance = float(acct_info)
+                        if state.get("funds_to_risk", 0) > real_balance:
+                            ftr_msg = (f"⚠️ FUNDS TO RISK (${state['funds_to_risk']:.2f}) is higher than "
+                                       f"your actual account balance (${real_balance:.2f}). You can't risk "
+                                       f"more than you actually have.")
+                            state["alerts"].append(ftr_msg)
+                            logging.warning(ftr_msg)
+                    except Exception as bal_check_err:
+                        logging.debug(f"Funds-to-risk vs balance check skipped: {bal_check_err}")
+
                     stream_ok = False
                     try:
                         await state["client"].subscribe_symbol_stream(
@@ -2311,6 +3713,129 @@ async def handle_request(request):
 
             asyncio.create_task(start_session())
             return web.json_response({"status": "ok"})
+
+        # --- 1b. SMART STAKE AFFIRM ACTION ---
+        # Fired by the questionnaire's Affirm button, AFTER a normal SYNC has
+        # already happened (the toggle on its own, set at SYNC, only decides
+        # whether the questionnaire appears). Validates and, if everything
+        # fits, locks Base Stake, Funds to Risk, Minimum Payout and Levels
+        # for the rest of the session — none of these can change again
+        # without a fresh SYNC + re-Affirm, same as Base Stake/Funds to
+        # Risk/Levels already can't change mid-session without a resync.
+        if action == 'SMART_STAKE_AFFIRM':
+            if not state.get("smart_stake_enabled"):
+                return web.json_response({
+                    "status": "error",
+                    "message": "Smart Stake isn't turned on — toggle it on and SYNC first."
+                }, status=400)
+
+            mode = str(data.get('mode', '')).upper().strip()
+            profit_mode = str(data.get('profit_mode', '')).upper().strip() or None
+
+            if mode not in ('FIXED', 'LIVE'):
+                return web.json_response({
+                    "status": "error",
+                    "message": "Choose Fixed Ladder or Live Ladder to continue."
+                }, status=400)
+            if mode == 'LIVE' and profit_mode not in ('A', 'B'):
+                return web.json_response({
+                    "status": "error",
+                    "message": "Choose whether Live Ladder should strictly use Funds to Risk (Option A) or use profit as it builds (Option B)."
+                }, status=400)
+
+            try:
+                levels = int(data.get('levels', 0))
+            except Exception:
+                levels = 0
+            try:
+                base = round(float(data.get('base_amount', 0)), 3)
+            except Exception:
+                base = 0.0
+            try:
+                funds_to_risk = float(data.get('funds_to_risk', 0))
+            except Exception:
+                funds_to_risk = 0.0
+            min_payout = safe_int(data.get('min_payout'), 0)
+
+            # --- VALIDATION: genuinely invalid input first ---
+            if levels < SMART_STAKE_MIN_LEVELS or levels > SMART_STAKE_MAX_LEVELS:
+                return web.json_response({
+                    "status": "error",
+                    "message": f"Levels must be between {SMART_STAKE_MIN_LEVELS} and {SMART_STAKE_MAX_LEVELS}."
+                }, status=400)
+            if base < MIN_STAKE:
+                return web.json_response({
+                    "status": "error",
+                    "message": f"Base Stake (${base:.2f}) is below PocketOption's ${MIN_STAKE:.0f} minimum. Raise Base Stake."
+                }, status=400)
+            if base > MAX_STAKE:
+                return web.json_response({
+                    "status": "error",
+                    "message": f"Base Stake (${base:.2f}) is above PocketOption's ${MAX_STAKE:,.0f} maximum. Reduce Base Stake."
+                }, status=400)
+            if funds_to_risk <= 0:
+                return web.json_response({
+                    "status": "error",
+                    "message": "Funds to Risk must be a positive number. Fix Funds to Risk."
+                }, status=400)
+            if min_payout <= 0 or min_payout >= 100:
+                return web.json_response({
+                    "status": "error",
+                    "message": "Minimum Payout must be a percentage between 1 and 99. Fix Minimum Payout."
+                }, status=400)
+
+            # --- VALIDATION: valid numbers, but not enough to work with ---
+            if base > funds_to_risk:
+                return web.json_response({
+                    "status": "error",
+                    "message": f"Base Stake (${base:.2f}) alone is already more than Funds to Risk (${funds_to_risk:.2f}). Increase Funds to Risk."
+                }, status=400)
+
+            offsets, fits = smart_stake_solve_trim(base, levels, min_payout, funds_to_risk)
+            if not fits:
+                return web.json_response({
+                    "status": "error",
+                    "message": (f"Even with maximum trim, {levels} levels at ${base:.2f} Base Stake don't fit "
+                                 f"inside ${funds_to_risk:.2f} Funds to Risk at {min_payout}% Minimum Payout. "
+                                 f"Increase Funds to Risk, increase Minimum Payout, reduce Levels, or reduce Base Stake.")
+                }, status=400)
+
+            stakes, worst_case_total = smart_stake_worst_case(base, levels, offsets, min_payout)
+
+            state["smart_stake_affirmed"] = True
+            state["smart_stake_levels"] = levels
+            state["smart_stake_mode"] = mode
+            state["smart_stake_profit_mode"] = profit_mode if mode == 'LIVE' else None
+            state["smart_stake_locked_base"] = base
+            state["smart_stake_locked_funds"] = funds_to_risk
+            state["smart_stake_locked_min_payout"] = min_payout
+            state["smart_stake_offsets"] = offsets
+            state["smart_stake_stakes"] = stakes
+            state["smart_stake_cycle_loss"] = 0.0
+            state["base_amount"] = base
+            state["funds_to_risk"] = funds_to_risk
+            state["min_payout"] = min_payout
+            state["multipliers"] = smart_stake_display_multipliers(levels, stakes)
+
+            trimmed_steps = [i + 1 for i, o in enumerate(offsets) if o < -1e-9]
+            state["smart_stake_trimmed_steps"] = trimmed_steps
+            state["smart_stake_worst_case_total"] = round(worst_case_total, 2)
+            if trimmed_steps:
+                log_activity(f"Smart Stake affirmed: {mode}{'/'+profit_mode if profit_mode else ''}, "
+                             f"{levels} levels, trimmed steps {trimmed_steps} (worst case ${worst_case_total:.2f})",
+                             category="smart_stake")
+            else:
+                log_activity(f"Smart Stake affirmed: {mode}{'/'+profit_mode if profit_mode else ''}, "
+                             f"{levels} levels, no trim needed (worst case ${worst_case_total:.2f})",
+                             category="smart_stake")
+
+            return web.json_response({
+                "status": "ok",
+                "stakes": stakes,
+                "multipliers": state["multipliers"],
+                "worst_case_total": round(worst_case_total, 2),
+                "trimmed_steps": trimmed_steps
+            })
 
         # --- 2. MANUAL TRADE ACTION ---
         if action == 'TRADE':
@@ -2417,6 +3942,34 @@ async def handle_request(request):
                 "scraped_payout": 0, # Kept structural key placeholder intact for UI payload parity
                 "min_payout": state["min_payout"],
                 "alerts": state["alerts"],
+                # Rolling activity-log ticker data — only sent while the bot is
+                # genuinely active and connected (per spec: outside that, the
+                # existing one-time alert popups are what's shown instead).
+                # Filtered for actual current relevance, not just age — see
+                # build_ticker_entries(): a status-type entry (paused/
+                # connected/smart-stake) only shows its single latest instance,
+                # and anything tagged to an asset you've since switched away
+                # from is dropped outright, so a stale payout-pause note about
+                # a pair you no longer trade can't keep sitting there just
+                # because few newer things have happened since.
+                "activity_log": build_ticker_entries(state.get("activity_log", []), state.get("active_asset"), state.get("trade_cycle_id"))
+                                if (is_successfully_synced and state.get("is_running")) else [],
+
+                # --- SMART STAKE (for the questionnaire / read-only display) ---
+                "smart_stake_enabled": state.get("smart_stake_enabled", False),
+                "smart_stake_affirmed": state.get("smart_stake_affirmed", False),
+                "smart_stake_levels": state.get("smart_stake_levels", 0),
+                "smart_stake_mode": state.get("smart_stake_mode"),
+                "smart_stake_profit_mode": state.get("smart_stake_profit_mode"),
+                "smart_stake_locked_base": state.get("smart_stake_locked_base"),
+                "smart_stake_locked_funds": state.get("smart_stake_locked_funds"),
+                "smart_stake_locked_min_payout": state.get("smart_stake_locked_min_payout"),
+                "smart_stake_stakes": state.get("smart_stake_stakes", []),
+                "smart_stake_trimmed_steps": state.get("smart_stake_trimmed_steps", []),
+                "smart_stake_worst_case_total": state.get("smart_stake_worst_case_total", 0.0),
+                "multipliers": state.get("multipliers", [1.0] * 10),  # read-only auto-filled ratios while Smart Stake is active
+                "last_refusal": state.get("last_refusal"),  # {time, code, hint, count, asset} or None — shown from the 1st refusal, not just the 3rd
+                "smart_stake_awaiting_setup": state.get("smart_stake_enabled", False) and not state.get("smart_stake_affirmed", False),  # True = bot is holding, will NOT trade yet
                 "trial_expired": state.get("_trial_expired", False),  # Tells the content script
                                                                        # whether to show/hide the
                                                                        # "Extend Trial" link — only
@@ -2585,16 +4138,18 @@ async def handle_request(request):
                 "message": "Can't extend yet — sync at least once first, or the trial record is invalid."
             }, status=400)
             
-        if action == 'RESET': 
+        if action == 'RESET':
             state.update({"current_step": 0, "daily_profit": 0.0})
             state["current_stake"] = state.get("base_amount", 1.0)
+            state["trade_cycle_id"] = state.get("trade_cycle_id", 0) + 1
             return web.json_response({"status": "ok"})
 
-        if action == 'PAUSE': 
+        if action == 'PAUSE':
             state["is_paused"] = True
             state["manual_pause"] = True  # Manual override — auto resume will not clear this
             logging.info(f"⏸️ MANUAL PAUSE: {state.get('active_asset', '?')}")
             status_log.info("Bot paused")
+            log_activity(f"PAUSED (manual) on {state.get('active_asset', '?')}", category="pause_state", asset=state.get('active_asset'))
             return web.json_response({"status": "ok"})
 
         if action == 'AUTO_PAUSE':
@@ -2617,6 +4172,7 @@ async def handle_request(request):
             state["manual_pause"] = False
             logging.info(f"▶️ MANUAL RESUME: {state.get('active_asset', '?')}")
             status_log.info("Bot active")
+            log_activity(f"RESUMED (manual) on {state.get('active_asset', '?')}", category="pause_state", asset=state.get('active_asset'))
             return web.json_response({"status": "ok"})
 
         if action == 'AUTO_RESUME':
@@ -2625,6 +4181,17 @@ async def handle_request(request):
                 if state.get("is_paused"):
                     logging.info(f"▶️ AUTO-RESUME: {state.get('active_asset', '?')} payout recovered and stable")
                     status_log.info("Resumed: payout recovered")
+                    # Ticker fix (2026-12-24): this path never used to touch
+                    # the ticker at all, so a "PAUSED — payout X%" line
+                    # (from anywhere — manual pause, the trading-loop's own
+                    # low-payout check, etc) just sat there forever as the
+                    # latest pause_state entry, even once the bot had long
+                    # since auto-resumed and was trading fine again. Logging
+                    # here, same as manual RESUME does, lets this newer
+                    # entry supersede it (pause_state is a STATUS_CATEGORY —
+                    # only the latest of each ever shows on the ticker).
+                    log_activity(f"RESUMED (payout recovered) on {state.get('active_asset', '?')}",
+                                 category="pause_state", asset=state.get('active_asset'))
                 state["is_paused"] = False
             return web.json_response({"status": "ok"})
 
@@ -2633,6 +4200,7 @@ async def handle_request(request):
             state["manual_pause"] = state["is_paused"]  # Sync manual_pause with toggled state
             logging.info(f"{'⏸️ MANUAL PAUSE' if state['is_paused'] else '▶️ MANUAL RESUME'} (toggle): {state.get('active_asset', '?')}")
             status_log.info("Bot paused" if state["is_paused"] else "Bot active")
+            log_activity(f"{'PAUSED' if state['is_paused'] else 'RESUMED'} (manual toggle) on {state.get('active_asset', '?')}", category="pause_state", asset=state.get('active_asset'))
             return web.json_response({"status": "ok"})
 
         return web.json_response({"status": "unknown"})
@@ -2675,6 +4243,8 @@ async def main():
     asyncio.create_task(strategy_loop())
     asyncio.create_task(connection_monitor())
     asyncio.create_task(payout_monitor())
+    asyncio.create_task(friday_closure_monitor())
+    asyncio.create_task(balance_refresher())
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     bind_host = _enforce_local_only_bind(LOCAL_ONLY_HOST)
