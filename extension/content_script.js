@@ -1014,6 +1014,13 @@ const initZigZagBot = () => {
                             // is normally nothing (closed), so this silently
                             // never found anything and got permanently stuck.
                             let weOpenedItForScan = false;
+                            // Fix (2026-12-25): if the opener isn't found, this used
+                            // to just silently do nothing — no console warning, no
+                            // on-panel sign, nothing. The scan would sit "LOOKING FOR
+                            // BETTER ASSET..." forever with zero way to tell that from
+                            // "genuinely found nothing yet". Now it's logged AND
+                            // surfaced on the panel, distinct from the normal case.
+                            let assetListOpenFailed = false;
                             if (scrapeAssetList().length === 0) {
                                 const opener = document.querySelector('a.pair-number-wrap');
                                 if (opener) {
@@ -1022,6 +1029,9 @@ const initZigZagBot = () => {
                                     // Same settle wait as the payout guard above —
                                     // the page's own numbers lag right after opening.
                                     await new Promise(r => setTimeout(r, LIST_SETTLE_MS));
+                                } else {
+                                    assetListOpenFailed = true;
+                                    console.warn('⚠️ Auto-switch scan: asset-list opener (a.pair-number-wrap) not found on page — cannot scan for a better asset.');
                                 }
                             }
 
@@ -1055,7 +1065,12 @@ const initZigZagBot = () => {
                                     console.error('Auto-switch request failed:', e);
                                 }
                             } else {
-                                console.log(`🔀 Auto-switch scan found no better ${syncedCategoryIsOtc ? 'OTC' : 'non-OTC'} asset >= ${minP}% right now.`);
+                                if (assetListOpenFailed) {
+                                    console.log(`🔀 Auto-switch scan aborted — couldn't open the asset list to scan it.`);
+                                    if (watchEl) watchEl.innerText = `LOW PAYOUT — COULDN'T OPEN ASSET LIST TO SCAN`;
+                                } else {
+                                    console.log(`🔀 Auto-switch scan found no better ${syncedCategoryIsOtc ? 'OTC' : 'non-OTC'} asset >= ${minP}% right now.`);
+                                }
                             }
 
                             // Always close what we opened for scanning, whether
