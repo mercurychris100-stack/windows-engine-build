@@ -153,7 +153,7 @@ state = {
                                    # which is already far enough in the past to never hold anything up.
     "cached_balance": None,        # Kept fresh by balance_refresher() — see BALANCE_CACHE_MAX_AGE_SEC
     "cached_balance_time": 0,      # and place_new_order(), which reads this instead of its own live fetch.
-    "multipliers": [1.0] * 10,    # Updated to 10 slots to match UI boxes
+    "multipliers": [1.0] * 11,    # Updated to 11 slots to match UI boxes (2026-12-25: was 10)
     "base_amount": 1.0, 
     "current_stake": 1.0,
     "current_step": 0,
@@ -742,7 +742,9 @@ def build_ticker_entries(full_log, active_asset, active_cycle=None):
 SMART_STAKE_STANDARD_PCT = [130.0, 64.29, 47.44, 41.62, 39.43, 38.60, 38.23, 38.09, 38.05, 38.02]
 SMART_STAKE_TRIM_CAPS = [13.0, 8.0, 6.0, 3.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]
 SMART_STAKE_BONUS_CAP = 3.0
-SMART_STAKE_MAX_LEVELS = 10
+SMART_STAKE_MAX_LEVELS = 11  # was 10 — the % schedule and trim caps below already had
+                              # a 10th entry that went unused at the old cap; raising
+                              # this to 11 is what actually lets Step 10 use it.
 SMART_STAKE_MIN_LEVELS = 2
 
 
@@ -910,9 +912,11 @@ def smart_stake_display_multipliers(levels, stakes):
     """Smart Stake's multiplier boxes are read-only, auto-filled with the
     RESULT of the calculation (stake[i] / stake[i-1]), never an input to
     it — there is no 'multiplier' input at all once Smart Stake is active.
-    Pads out to 10 boxes (1.0 = inert) so the UI's fixed 10-box layout
-    still has something sane in every slot."""
-    out = [1.0] * 10
+    Pads out to 11 boxes (1.0 = inert) so the UI's fixed 11-box layout
+    still has something sane in every slot. The last box is always inert
+    by construction — N steps only ever have N-1 transitions between them,
+    same as it was when this padded to 10 for a 10-level max."""
+    out = [1.0] * 11
     for i in range(1, min(levels, len(stakes))):
         prev = stakes[i - 1] if stakes[i - 1] else 1.0
         out[i - 1] = round(stakes[i] / prev, 4) if prev else 1.0
@@ -3551,7 +3555,7 @@ async def handle_request(request):
             state.update({
                 "active_asset": target_asset,
                 "base_amount": round(float(data.get('base_amount', 1.0)), 3),
-                "multipliers": data.get('multipliers', [1.0] * 10),
+                "multipliers": data.get('multipliers', [1.0] * 11),
                 "chart_tf": requested_tf,
                 "duration": requested_duration,  # Trade length: the EXP (S) box (falls back to the chart timeframe if absent/invalid)
                 "daily_goal": float(data.get('daily_goal', 50.0)),
@@ -3967,7 +3971,7 @@ async def handle_request(request):
                 "smart_stake_stakes": state.get("smart_stake_stakes", []),
                 "smart_stake_trimmed_steps": state.get("smart_stake_trimmed_steps", []),
                 "smart_stake_worst_case_total": state.get("smart_stake_worst_case_total", 0.0),
-                "multipliers": state.get("multipliers", [1.0] * 10),  # read-only auto-filled ratios while Smart Stake is active
+                "multipliers": state.get("multipliers", [1.0] * 11),  # read-only auto-filled ratios while Smart Stake is active
                 "last_refusal": state.get("last_refusal"),  # {time, code, hint, count, asset} or None — shown from the 1st refusal, not just the 3rd
                 "smart_stake_awaiting_setup": state.get("smart_stake_enabled", False) and not state.get("smart_stake_affirmed", False),  # True = bot is holding, will NOT trade yet
                 "trial_expired": state.get("_trial_expired", False),  # Tells the content script
