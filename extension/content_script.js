@@ -175,8 +175,8 @@ const initZigZagBot = () => {
         <div style="font-size:10px; color:#00ff88; font-weight:bold; margin-bottom:8px; text-align:center;">SMART STAKE SETUP</div>
         <div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px; margin-bottom:8px;">
             <div>
-                <label style="font-size:9px; color:#ffcc00; display:block; font-weight:bold; margin-bottom:2px;">LEVELS (2-10)</label>
-                <input type="number" id="ss_levels" value="8" min="2" max="10" style="width:85%; background:#000; color:#fff; border:1px solid #444; padding:5px; font-size:10px; border-radius:4px; outline:none;">
+                <label style="font-size:9px; color:#ffcc00; display:block; font-weight:bold; margin-bottom:2px;">LEVELS (2-11)</label>
+                <input type="number" id="ss_levels" value="8" min="2" max="11" style="width:85%; background:#000; color:#fff; border:1px solid #444; padding:5px; font-size:10px; border-radius:4px; outline:none;">
             </div>
             <div>
                 <label style="font-size:9px; color:#ffcc00; display:block; font-weight:bold; margin-bottom:2px;">BASE STAKE $</label>
@@ -204,7 +204,7 @@ const initZigZagBot = () => {
       </div>
 
       <div id="multiplier_grid" style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 12px;">
-          ${Array.from({length: 10}).map((_, i) => `
+          ${Array.from({length: 11}).map((_, i) => `
               <div class="m-box" id="box_container_${i}" style="display:flex; align-items:center; background:#111; padding:4px; border-radius:4px; border:1px solid #222; transition: all 0.3s ease; position:relative;">
                   <span style="font-size:8px; color:#666; width:15px;">${i + 1}</span>
                   <input type="number" step="0.1" id="m_${i}" class="mult-input" placeholder="1.0" style="width:100%; background:transparent; color:#fff; border:none; padding:4px; font-size:12px; text-align:center; font-weight:bold; outline:none;">
@@ -1360,8 +1360,8 @@ const initZigZagBot = () => {
         errEl.innerText = '';
 
         const levels = parseInt(document.getElementById('ss_levels').value);
-        if (isNaN(levels) || levels < 2 || levels > 10) {
-            errEl.innerText = "Levels must be between 2 and 10.";
+        if (isNaN(levels) || levels < 2 || levels > 11) {
+            errEl.innerText = "Levels must be between 2 and 11.";
             return;
         }
         const mode = document.querySelector('input[name="ss_ladder_mode"]:checked').value;
