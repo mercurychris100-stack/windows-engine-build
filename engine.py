@@ -3346,8 +3346,24 @@ async def strategy_loop():
                                 state["last_trade_time"] = current_time
                                 state["is_trading"] = True
 
+                                # --- STEP-4 DIRECTION OVERRIDE (added 2026-12-25) ---
+                                # On Smart Stake recovery step 4 (the 5th trade in a
+                                # losing sequence) only, place the OPPOSITE direction
+                                # of whatever the normal signal computed. Every other
+                                # step is untouched. Requested explicitly; the data we
+                                # checked beforehand actually argued against this (step
+                                # 4 was already running at/above 50% the normal way),
+                                # but it's being added as asked.
+                                executed_signal = signal
+                                if state["current_step"] == 4:
+                                    executed_signal = "put" if str(signal).lower() in ("call", "buy", "up") else "call"
+                                    logging.info(
+                                        f"🔄 STEP-4 OVERRIDE: signal was {signal.upper()} on {asset_str}, "
+                                        f"placing {executed_signal.upper()} instead (step-4 flip rule)."
+                                    )
+
                                 logging.info(f"🎯 SIGNAL: {signal.upper()} | {chart_tf}s HA bar (HTF {htf_agreement}) | {state.get('duration', chart_tf)}s expiry | Level: {state['current_step'] + 1} | Stake: ${stake}")
-                                log_activity(f"TRADE FIRED: {signal.upper()} on {asset_str} — Step {state['current_step'] + 1}, ${stake}", category="trade", asset=asset_str, cycle=state.get("trade_cycle_id", 0))
+                                log_activity(f"TRADE FIRED: {executed_signal.upper()} on {asset_str} — Step {state['current_step'] + 1}, ${stake}", category="trade", asset=asset_str, cycle=state.get("trade_cycle_id", 0))
 
                                 state["daily_profit"] -= stake
 
@@ -3380,7 +3396,7 @@ async def strategy_loop():
                                     )
 
                                 trade_meta = {
-                                    "asset": asset_str, "timeframe": chart_tf, "direction": signal,
+                                    "asset": asset_str, "timeframe": chart_tf, "direction": executed_signal,
                                     "step": state["current_step"],
                                     # Heikin-Ashi bars — what the entry signal is actually based on now.
                                     "bar0_open": ha_bar0["open"], "bar0_high": ha_bar0["high"],
@@ -3420,7 +3436,7 @@ async def strategy_loop():
                                     "duration_allowed": duration_allowed,
                                 }
 
-                                placed = await place_new_order(asset_str, stake, signal, meta=trade_meta)
+                                placed = await place_new_order(asset_str, stake, executed_signal, meta=trade_meta)
 
                                 # A placed trade keeps the lock until its result is known —
                                 # background_order_watchdog releases it when it finishes.
