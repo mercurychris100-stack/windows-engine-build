@@ -6,6 +6,7 @@ import logging
 import statistics
 import math
 import csv
+import uuid
 from collections import deque
 import pandas as pd
 import numpy as np
@@ -229,6 +230,22 @@ state = {
                                    # this engine already evaluated, so a closed
                                    # bar is only ever checked once, not
                                    # re-checked on every loop tick
+
+    # --- SHADOW STRATEGIES (added 2026-12-26) --- Three experimental entry
+    # ideas (wick/rejection, intrabar tick momentum, volatility-squeeze
+    # breakout) that run ALONGSIDE the real HA two-bar strategy purely to
+    # collect real forward-test data. They NEVER call place_new_order(),
+    # never touch stake/balance/daily_profit, and never affect the real
+    # trade's direction, timing, or outcome in any way. Each virtual trade
+    # is resolved purely from this engine's own live price feed (the same
+    # ticks on_live_tick already processes) — never read from PocketOption's
+    # order result/page, since there's no real order to look up. See
+    # shadow_check_wick_rejection(), shadow_check_vol_squeeze(),
+    # the tick-momentum check in on_live_tick(), and log_shadow_trade_csv().
+    "shadow_trades": [],                # Pending virtual trades awaiting resolution.
+    "shadow_tick_momentum_fired": {},   # Per asset — bar start-time the tick-momentum
+                                         # shadow strategy already fired on this bar,
+                                         # so it only ever fires once per forming bar.
     "recent_trades": deque(maxlen=20),  # Signatures of the last trades placed — used to tell
                                          # an in-flight trade apart from identical earlier ones
                                          # when its result is looked up on the page
@@ -2127,6 +2144,30 @@ def on_live_tick(data):
         closed_bar = _advance_bar_tracker(tf_state, tf, price, tick_time)
         _advance_bar_tracker(htf_state, htf, price, tick_time)
 
+        # --- SHADOW STRATEGIES: resolve any virtual trades (any asset, any
+        # strategy) whose expiry has passed, every single tick. Pure
+        # observation — see _shadow_resolve_due(). ---
+        if state.get("shadow_trades"):
+            _shadow_resolve_due(asset_name, price, tick_time)
+
+        # --- SHADOW STRATEGY #3 (tick momentum) --- judged INTRABAR, before
+        # this bar even closes, only for the asset actually being traded
+        # right now. Fires at most once per forming bar.
+        if asset_name == state.get("active_asset"):
+            current_ticks = tf_state.get("current_ticks") or []
+            current_bar = tf_state.get("current")
+            if current_bar is not None and len(current_ticks) >= SHADOW_TICK_MOMENTUM_MIN_TICKS:
+                bar_start = current_bar["start"]
+                if state["shadow_tick_momentum_fired"].get(asset_name) != bar_start:
+                    stats = _compute_tick_stats(current_ticks)
+                    if stats["reversal_count"] <= SHADOW_TICK_MOMENTUM_MAX_REVERSALS:
+                        net_move = current_ticks[-1][1] - current_ticks[0][1]
+                        tick_dir = "call" if net_move > 0 else ("put" if net_move < 0 else None)
+                        if tick_dir:
+                            state["shadow_tick_momentum_fired"][asset_name] = bar_start
+                            _shadow_fire("tick_momentum", asset_name, tick_dir, price, tick_time,
+                                         state.get("duration", tf))
+
         if closed_bar is not None:
             # Continuous correlation watch — only for the asset actually
             # being traded right now (not its companions, which also flow
@@ -2149,6 +2190,20 @@ def on_live_tick(data):
                             "primary_bar_direction": primary_direction,
                             **watch_result,
                         })
+
+                # --- SHADOW STRATEGIES #2 (wick/rejection) and #4 (vol
+                # squeeze) --- evaluated on every CLOSED bar for the active
+                # asset only, independent of whether the real HA two-bar
+                # signal fired this bar or not.
+                shadow_duration = state.get("duration", tf)
+                ha_closed = tf_state.get("ha_closed")
+                if ha_closed:
+                    wick_dir = shadow_check_wick_rejection(ha_closed[-1])
+                    if wick_dir:
+                        _shadow_fire("wick_rejection", asset_name, wick_dir, price, tick_time, shadow_duration)
+                squeeze_dir = shadow_check_vol_squeeze(closed_bar)
+                if squeeze_dir:
+                    _shadow_fire("vol_squeeze", asset_name, squeeze_dir, price, tick_time, shadow_duration)
     except Exception as e:
         logging.debug(f"on_live_tick parse failed: {e}")
 
@@ -2582,6 +2637,153 @@ def log_correlation_watch(row: dict):
             writer.writerow({k: row.get(k, "") for k in _CORR_WATCH_FIELDS})
     except Exception as e:
         logging.debug(f"log_correlation_watch failed: {e}")
+
+
+# =============================================================================
+# SHADOW STRATEGIES (added 2026-12-26)
+# =============================================================================
+# Three experimental entry ideas, each running independently of (and without
+# ever affecting) the real HA two-bar strategy or any real order:
+#
+#   1. WICK/REJECTION  — a closed bar with a small body and one long wick is
+#      read as a rejection of that wick's push; bet the opposite direction.
+#   2. TICK MOMENTUM    — judged INTRABAR, before the bar even closes, from
+#      the raw tick flow so far (direction + how choppy it's been).
+#   3. VOL SQUEEZE      — a closed bar whose range is unusually tight
+#      (vol_regime_ratio below threshold) is read as a squeeze; bet that
+#      bar's own close direction, expecting the next bar to expand that way.
+#
+# Every virtual trade created here is resolved purely from this engine's own
+# live price feed — the same ticks on_live_tick() already processes for the
+# real strategy — NEVER from PocketOption's order result or page, since
+# there is no real order behind any of these. See _shadow_fire() /
+# _shadow_resolve_due() below for the create/resolve mechanics.
+
+SHADOW_WICK_BODY_RATIO_MAX = 0.4     # body must be under 40% of the bar's range
+SHADOW_WICK_RATIO_MIN = 2.0          # the longer wick must be >= 2x the shorter one
+SHADOW_TICK_MOMENTUM_MIN_TICKS = 15  # fire once the forming bar has at least this many ticks
+SHADOW_TICK_MOMENTUM_MAX_REVERSALS = 3  # and hasn't reversed direction more than this often
+SHADOW_VOL_SQUEEZE_MAX_RATIO = 0.7   # vol_regime_ratio below this counts as a squeeze
+
+SHADOW_LOG_PATH = "shadow_strategies_log.csv"
+_SHADOW_LOG_FIELDS = [
+    "timestamp", "strategy", "asset", "direction", "entry_price", "exit_price",
+    "entry_time", "expiry_time", "duration", "outcome", "trade_id",
+]
+
+
+def log_shadow_trade_csv(row: dict):
+    """One row per RESOLVED virtual trade. Separate file from signal_log.csv
+    on purpose, so shadow/experimental results never mix with or get
+    mistaken for real trade history."""
+    try:
+        file_exists = os.path.exists(SHADOW_LOG_PATH)
+        with open(SHADOW_LOG_PATH, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=_SHADOW_LOG_FIELDS)
+            if not file_exists:
+                writer.writeheader()
+            writer.writerow({k: row.get(k, "") for k in _SHADOW_LOG_FIELDS})
+    except Exception as e:
+        logging.debug(f"log_shadow_trade_csv failed: {e}")
+
+
+def shadow_check_wick_rejection(ha_bar0):
+    """Idea #2. Small body + one long wick on the just-closed HA bar ->
+    bet the reversal of whichever side the long wick pushed into.
+    Returns 'call', 'put', or None."""
+    try:
+        o, h, l, c = ha_bar0["open"], ha_bar0["high"], ha_bar0["low"], ha_bar0["close"]
+    except (KeyError, TypeError):
+        return None
+    full_range = h - l
+    if full_range <= 0:
+        return None
+    body_ratio = abs(c - o) / full_range
+    if body_ratio >= SHADOW_WICK_BODY_RATIO_MAX:
+        return None
+    upper_wick = h - max(o, c)
+    lower_wick = min(o, c) - l
+    if upper_wick > SHADOW_WICK_RATIO_MIN * max(lower_wick, 1e-9):
+        return "put"   # rejected an upward push -> bet it falls
+    if lower_wick > SHADOW_WICK_RATIO_MIN * max(upper_wick, 1e-9):
+        return "call"  # rejected a downward push -> bet it rises
+    return None
+
+
+def shadow_check_vol_squeeze(raw_bar0):
+    """Idea #4. A just-closed raw bar whose range is well below its recent
+    average (a squeeze) -> bet that bar's own close direction, expecting
+    the next bar to expand out of the squeeze that way.
+    Returns 'call', 'put', or None."""
+    ratio = raw_bar0.get("vol_regime_ratio")
+    if ratio is None or ratio >= SHADOW_VOL_SQUEEZE_MAX_RATIO:
+        return None
+    o, c = raw_bar0.get("open"), raw_bar0.get("close")
+    if o is None or c is None:
+        return None
+    if c > o:
+        return "call"
+    if c < o:
+        return "put"
+    return None
+
+
+def _shadow_fire(strategy, asset_name, direction, entry_price, entry_time, duration):
+    """Records one virtual trade — never places a real order, never touches
+    stake/balance/daily_profit. Just queues it for resolution against the
+    live price feed once its expiry time passes."""
+    trade = {
+        "id": str(uuid.uuid4()),
+        "strategy": strategy,
+        "asset": asset_name,
+        "direction": direction,
+        "entry_price": entry_price,
+        "entry_time": entry_time,
+        "expiry_time": entry_time + duration,
+        "duration": duration,
+    }
+    state["shadow_trades"].append(trade)
+    logging.info(
+        f"🧪 SHADOW [{strategy}]: {direction.upper()} on {asset_name} @ {entry_price} "
+        f"(virtual only — no real order placed)"
+    )
+
+
+def _shadow_resolve_due(asset_name, price, tick_time):
+    """Checks pending virtual trades for this asset whose expiry has passed,
+    settles them against the CURRENT live tick price (the nearest real price
+    this engine has to that expiry moment), and logs the result. Never reads
+    or waits on anything from PocketOption's own order/page result."""
+    pending = state.get("shadow_trades", [])
+    if not pending:
+        return
+    still_pending = []
+    for t in pending:
+        if t["asset"] != asset_name or tick_time < t["expiry_time"]:
+            still_pending.append(t)
+            continue
+        entry_price = t["entry_price"]
+        if price > entry_price:
+            actual = "call"
+        elif price < entry_price:
+            actual = "put"
+        else:
+            actual = None
+        if actual is None:
+            outcome = "DRAW"
+        else:
+            outcome = "WIN" if actual == t["direction"] else "LOSS"
+        logging.info(
+            f"🧪 SHADOW [{t['strategy']}] RESOLVED: {t['direction'].upper()} on {asset_name} "
+            f"entry={entry_price} exit={price} -> {outcome}"
+        )
+        log_shadow_trade_csv({
+            "timestamp": tick_time, "strategy": t["strategy"], "asset": asset_name,
+            "direction": t["direction"], "entry_price": entry_price, "exit_price": price,
+            "entry_time": t["entry_time"], "expiry_time": t["expiry_time"],
+            "duration": t["duration"], "outcome": outcome, "trade_id": t["id"],
+        })
+    state["shadow_trades"] = still_pending
 
 
 def ensure_asset_accepted(asset):
