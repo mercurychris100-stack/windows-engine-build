@@ -1,5 +1,29 @@
 const API_URL = "http://localhost:5005/control";
 
+// --- SINGLE-TAB LOCK (added 2026-12-26) ---
+// A fresh id per page load, used so the engine can tell this tab apart from
+// any other PocketOption tab/profile that might also be polling it — see
+// handle_request()'s lock check on the engine side. Every call to API_URL
+// gets this attached automatically below, via a scoped fetch() wrapper —
+// content scripts run in their own isolated JS world, so this never touches
+// or affects PocketOption's own page code, only this extension's requests.
+const TAB_ID = (window.crypto && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : ('tab_' + Math.random().toString(36).slice(2) + Date.now());
+let zzLockedOut = false;   // true once the engine tells us another tab owns it
+
+const _zzNativeFetch = window.fetch.bind(window);
+window.fetch = function(input, init) {
+    try {
+        if (input === API_URL && init && typeof init.body === 'string') {
+            const parsed = JSON.parse(init.body);
+            parsed.tab_id = TAB_ID;
+            init = Object.assign({}, init, { body: JSON.stringify(parsed) });
+        }
+    } catch (e) { /* malformed body or something unexpected — just send as-is */ }
+    return _zzNativeFetch(input, init);
+};
+
 // ==============================================================================
 // AUTOMATIC SSID CAPTURE
 // ------------------------------------------------------------------------------
@@ -204,12 +228,13 @@ const initZigZagBot = () => {
       </div>
 
       <div id="multiplier_grid" style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 12px;">
-          ${Array.from({length: 11}).map((_, i) => `
+          ${Array.from({length: 10}).map((_, i) => `
               <div class="m-box" id="box_container_${i}" style="display:flex; align-items:center; background:#111; padding:4px; border-radius:4px; border:1px solid #222; transition: all 0.3s ease; position:relative;">
                   <span style="font-size:8px; color:#666; width:15px;">${i + 1}</span>
                   <input type="number" step="0.1" id="m_${i}" class="mult-input" placeholder="1.0" style="width:100%; background:transparent; color:#fff; border:none; padding:4px; font-size:12px; text-align:center; font-weight:bold; outline:none;">
                   <span id="m_ssdisplay_${i}" style="display:none; position:absolute; left:19px; right:3px; top:2px; bottom:2px; background:transparent; color:#fff; font-size:12px; font-weight:bold; text-align:center; line-height:22px; border-radius:3px; pointer-events:none;"></span>
                   <span id="m_current_${i}" class="zz-blink-c" style="display:none; position:absolute; right:3px; top:1px; font-size:13px; line-height:1; color:#3399ff; font-weight:bold; text-shadow:0 0 4px rgba(51,153,255,0.8);">C</span>
+                  <span id="m_end_${i}" style="display:none; position:absolute; right:3px; bottom:1px; font-size:9px; line-height:1; color:#ff4d4d; font-weight:bold; text-shadow:0 0 4px rgba(255,77,77,0.7);">END</span>
               </div>
           `).join('')}
       </div>
@@ -225,6 +250,17 @@ const initZigZagBot = () => {
     `;
 
     document.body.appendChild(botUI);
+
+    // --- SINGLE-TAB LOCK overlay --- covers the panel in place whenever the
+    // engine says another tab/profile already owns it (see TAB_ID / the
+    // fetch wrapper above, and the STATUS-poll handling below). Polling
+    // keeps running underneath so it disappears on its own the moment the
+    // other tab closes and this one gets the lock.
+    const lockOverlay = document.createElement('div');
+    lockOverlay.id = 'zigzag_lock_overlay';
+    lockOverlay.style.cssText = `display:none; position: fixed; top: 20px; left: 20px; width: 340px; min-height: 80px; background: rgba(10,10,10,0.97); color: #ff4d4d; font-family: sans-serif; padding: 16px; border: 1px solid #ff4d4d; z-index: 2147483647; border-radius: 8px; box-shadow: 0px 10px 30px rgba(0,0,0,0.6); font-size: 12px; font-weight: bold; text-align: center; line-height: 1.4;`;
+    lockOverlay.innerText = "ZigZag Sniper is already active on another tab/profile.";
+    document.body.appendChild(lockOverlay);
 
     // Ticker marquee keyframes — injected once. Starts fully off-screen to
     // the right and scrolls left to fully off-screen on the left, same as a
@@ -684,9 +720,30 @@ const initZigZagBot = () => {
                 body: JSON.stringify({ action: 'STATUS', scraped_payout: scrapedPayout, final_payout: lastComputedPayout, min_payout: minP })
             });
             const d = await r.json();
-            
+
+            // --- SINGLE-TAB LOCK --- another tab/profile already owns the
+            // engine right now. Show the overlay, hide the real panel, and
+            // skip all normal status rendering below — but keep polling, so
+            // this flips back the moment the other tab is gone.
+            const lockOverlayEl = document.getElementById('zigzag_lock_overlay');
+            if (d.locked) {
+                if (!zzLockedOut) {
+                    zzLockedOut = true;
+                    if (lockOverlayEl) {
+                        lockOverlayEl.innerText = d.message || "ZigZag Sniper is already active on another tab/profile.";
+                        lockOverlayEl.style.display = "block";
+                    }
+                    botUI.style.display = "none";
+                }
+                return;
+            } else if (zzLockedOut) {
+                zzLockedOut = false;
+                if (lockOverlayEl) lockOverlayEl.style.display = "none";
+                botUI.style.display = "block";
+            }
+
             if (d.reconcile) handleReconcileRequest(d.reconcile);   // engine lost a trade's result — look it up on the page
-            
+
             if (d.status === "ok") {
                 disconnectedAlerted = false;
                 const modeEl = document.getElementById('ui_mode');
@@ -1145,20 +1202,41 @@ const initZigZagBot = () => {
                     }
                 }
 
+                // The grid is ALWAYS exactly 10 boxes, regardless of LEVELS — never
+                // hidden/shrunk. LEVELS only matters for the red END mark below: it
+                // tells us which box index is "one past" whatever LEVELS currently
+                // allows, so that box can still be shown (lit green, same as always)
+                // with an END warning on it, instead of being hidden entirely.
+                let liveLevels = parseInt(document.getElementById('ss_levels')?.value);
+                if (isNaN(liveLevels) || liveLevels < 2) liveLevels = 2;
+                if (liveLevels > 11) liveLevels = 11;
+
                 document.querySelectorAll('.m-box').forEach((box, index) => {
                     const input = document.getElementById(`m_${index}`);
                     const val = parseFloat(input ? input.value : 1);
                     const cDot = document.getElementById(`m_current_${index}`);
+                    const endMark = document.getElementById(`m_end_${index}`);
 
                     // NEXT (green): the box whose multiplier would be used if the
-                    // trade in play right now also loses — back to the original,
-                    // single-highlight styling (green, red if the value is bad).
+                    // trade in play right now also loses — unchanged from before,
+                    // not restricted to "real" boxes. When the bot is playing its
+                    // very last configured step (current_step === levels - 1), this
+                    // naturally lands one box past what LEVELS actually allows —
+                    // which is exactly the box the END mark belongs on. At the
+                    // absolute max (levels=11), current_step can reach 11, which is
+                    // past all 10 boxes that exist — so nothing lights up at all,
+                    // same as "there's nothing left to warn about."
                     const isNext = (index === d.current_step && d.is_running);
                     // CURRENT: the box whose multiplier was already applied to
                     // produce the stake currently in play. Doesn't exist as a BOX
                     // at Step 0 (pure base stake, no multiplier used yet) — that
                     // case is handled separately below, on the Stake field itself.
                     const isCurrent = (d.current_step > 0 && index === d.current_step - 1 && d.is_running);
+                    // END: this green (NEXT) box is one step past the last real
+                    // level LEVELS currently allows — i.e. the trade in play right
+                    // now (current_step === levels - 1) is the last one the bot can
+                    // actually afford, so if it loses too, it just ends here.
+                    const isEnd = (isNext && d.current_step === liveLevels - 1);
 
                     if (isNext) {
                         if (val <= 0) {
@@ -1180,6 +1258,7 @@ const initZigZagBot = () => {
                     // border/background change — the box's own color is only ever
                     // about NEXT (and whether its value is usable).
                     if (cDot) cDot.style.display = isCurrent ? "inline" : "none";
+                    if (endMark) endMark.style.display = isEnd ? "inline" : "none";
                 });
 
                 // Step 0 special case: there's no box for "current" yet (nothing's
