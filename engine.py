@@ -7,6 +7,12 @@ import statistics
 import math
 import csv
 import uuid
+import socket
+import shutil
+import subprocess
+import sqlite3
+import tempfile
+import threading
 from collections import deque
 import pandas as pd
 import numpy as np
@@ -4478,6 +4484,302 @@ def _enforce_local_only_bind(host: str) -> str:
         )
     return host
 
+# =============================================================================
+# ONE-CLICK CHROME LAUNCH (added 2026-12-26) — folds what the separate
+# "Start ZigZag Sniper.command"/".bat" scripts used to do directly into the
+# engine itself, so there's a single double-clickable file and no terminal
+# window at all. See the discussion this replaced for why.
+# =============================================================================
+
+def _engine_already_running() -> bool:
+    """Quick local check: is something already listening on our own API
+    port? Used only to decide whether THIS launch should also open Chrome
+    and start the server, or whether another already-running copy is
+    already doing both."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(0.5)
+    try:
+        s.connect((LOCAL_ONLY_HOST, ENGINE_PORT))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def _own_dir() -> str:
+    """The folder the engine executable (or script) itself lives in."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _extension_dir() -> str:
+    """Where manifest.json, content_script.js, and ssid_hook.js actually
+    live: the 'Extension' subfolder that sits beside the engine executable
+    — not the engine's own folder. Falls back to the engine's own folder
+    if no such subfolder is found, in case a future build lays files out
+    differently."""
+    own_dir = _own_dir()
+    ext_subdir = os.path.join(own_dir, "Extension")
+    if os.path.isfile(os.path.join(ext_subdir, "manifest.json")):
+        return ext_subdir
+    return own_dir
+
+
+def _extension_loaded_marker_path() -> str:
+    """Where we remember 'has the one-time --load-extension launch already
+    been attempted on this machine before' — lives beside the engine
+    executable itself (not inside the Extension subfolder), so it's not
+    tied to the extension files and survives independently of them."""
+    return os.path.join(_own_dir(), ".zigzag_extension_loaded")
+
+
+def _extension_already_loaded() -> bool:
+    return os.path.isfile(_extension_loaded_marker_path())
+
+
+def _mark_extension_loaded():
+    try:
+        with open(_extension_loaded_marker_path(), "w") as f:
+            f.write("ZigZag Sniper has already run the one-time Chrome extension load on this machine.\n")
+    except OSError as e:
+        logging.warning(f"⚠️ Could not write the extension-loaded marker ({e}).")
+
+
+def _chrome_user_data_dir():
+    """Where Chrome keeps its real profiles — the actual data a human uses
+    day to day, not a throwaway folder we made up."""
+    if sys.platform == "darwin":
+        return os.path.expanduser("~/Library/Application Support/Google/Chrome")
+    elif sys.platform.startswith("win"):
+        local_app_data = os.environ.get("LOCALAPPDATA", "")
+        return os.path.join(local_app_data, "Google", "Chrome", "User Data")
+    return None
+
+
+def _profile_has_pocketoption_cookie(profile_dir: str) -> bool:
+    """Checks whether this Chrome profile has ever had a pocketoption.com
+    cookie — existence only, never the cookie's actual (encrypted) value.
+    That's enough to tell "this profile has logged into PocketOption
+    before" without touching anything resembling a credential."""
+    for rel in ("Network/Cookies", "Cookies"):
+        cookie_path = os.path.join(profile_dir, rel)
+        if not os.path.isfile(cookie_path):
+            continue
+        tmp_copy = None
+        try:
+            # Chrome often holds a lock on its live Cookies file, so this
+            # reads off a throwaway copy rather than the live file directly.
+            tmp_fd, tmp_copy = tempfile.mkstemp(suffix=".sqlite")
+            os.close(tmp_fd)
+            shutil.copy2(cookie_path, tmp_copy)
+            conn = sqlite3.connect(tmp_copy)
+            try:
+                cur = conn.execute(
+                    "SELECT COUNT(*) FROM cookies WHERE host_key LIKE '%pocketoption.com%'"
+                )
+                if cur.fetchone()[0] > 0:
+                    return True
+            finally:
+                conn.close()
+        except Exception:
+            continue
+        finally:
+            if tmp_copy and os.path.exists(tmp_copy):
+                try:
+                    os.remove(tmp_copy)
+                except OSError:
+                    pass
+    return False
+
+
+def _find_pocketoption_profile_name() -> str:
+    """Scans every real Chrome profile on this machine for one that's
+    already logged into PocketOption (by cookie existence only — see
+    _profile_has_pocketoption_cookie). Falls back to the plain 'Default'
+    profile if none is found, or if the scan can't run at all."""
+    base = _chrome_user_data_dir()
+    if not base or not os.path.isdir(base):
+        return "Default"
+    try:
+        candidates = sorted(
+            name for name in os.listdir(base)
+            if name == "Default" or name.startswith("Profile ")
+        )
+    except OSError:
+        return "Default"
+    for name in candidates:
+        if _profile_has_pocketoption_cookie(os.path.join(base, name)):
+            logging.info(f"🔎 Found an existing PocketOption login in Chrome profile '{name}' — using it.")
+            return name
+    logging.info("🔎 No existing PocketOption login found in any Chrome profile — using 'Default'.")
+    return "Default"
+
+
+def _is_chrome_running() -> bool:
+    """Is Chrome already open right now? --load-extension (and
+    --profile-directory) only take effect when Chrome STARTS fresh — an
+    already-running Chrome just ignores them and opens a plain new tab, so
+    this is checked first to decide whether to even attempt it."""
+    try:
+        if sys.platform == "darwin":
+            result = subprocess.run(["pgrep", "-x", "Google Chrome"], capture_output=True)
+            return result.returncode == 0
+        elif sys.platform.startswith("win"):
+            result = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq chrome.exe"],
+                capture_output=True, text=True,
+            )
+            return "chrome.exe" in result.stdout.lower()
+    except Exception:
+        pass
+    return False
+
+
+def _notify_user(message: str, title: str = "ZigZag Sniper"):
+    """A native, Chrome-independent popup — used specifically for the
+    'Chrome is already open' case, since there's no Chrome page available
+    yet to show a message inside. Runs in a background thread on Windows so
+    a blocking message box doesn't hold up the rest of engine startup."""
+    try:
+        if sys.platform == "darwin":
+            safe_msg = message.replace('"', '\\"')
+            safe_title = title.replace('"', '\\"')
+            subprocess.Popen([
+                "osascript", "-e",
+                f'display dialog "{safe_msg}" with title "{safe_title}" buttons {{"OK"}} default button "OK"'
+            ])
+        elif sys.platform.startswith("win"):
+            import ctypes
+            def _show():
+                ctypes.windll.user32.MessageBoxW(0, message, title, 0x40 | 0x40000)  # info icon, topmost
+            threading.Thread(target=_show, daemon=True).start()
+    except Exception as e:
+        logging.warning(f"⚠️ Could not show native notice ({e}): {message}")
+
+
+def _launch_chrome_with_extension():
+    """Replaces what the old launcher scripts did — opens Chrome on the
+    user's REAL profile (whichever one is already logged into
+    PocketOption, or 'Default' otherwise). Never crashes the engine if
+    Chrome can't be found/launched; just logs it.
+
+    IMPORTANT: Chrome removed the ability to auto-load an unpacked
+    extension via the --load-extension command-line flag in official
+    'Chrome' branded builds starting at Chrome 137 (Google did this
+    deliberately, since that flag was commonly abused to smuggle in
+    malware — see their own announcement). There is no supported
+    command-line or background way around this anymore on a normal
+    personal computer:
+      - Chrome also refuses to honor an internal chrome:// URL (like
+        chrome://extensions) passed as a command-line startup argument —
+        confirmed directly (2026-12-27): it silently opens a blank New Tab
+        instead, with or without this script involved at all.
+      - Chrome also protects the 'Developer mode' preference (and the
+        unpacked-extension registration itself) with a tamper-detection
+        signature stored alongside it. Editing that value directly without
+        also forging a matching signature gets silently reset back by
+        Chrome on its very next launch. Forging that signature is a real,
+        documented technique — but it's one security researchers describe
+        as a malware/backdooring method, not a legitimate automation
+        trick, so this deliberately does not attempt it.
+    So this function no longer tries either of those. The only thing left
+    that's genuinely automatable — and still genuinely useful — is: find
+    the right Chrome profile, open Chrome straight to PocketOption on it
+    every time, and show a clear one-time reminder (a native popup, not
+    just a log line) of the 3 manual clicks needed the very first time on
+    a new machine: chrome://extensions -> Developer mode -> Load unpacked.
+    After that one time, it's permanent and this never asks again."""
+    try:
+        first_time = not _extension_already_loaded()
+
+        if _is_chrome_running():
+            if first_time:
+                msg = (
+                    "Chrome is already open. To finish the one-time extension setup, please "
+                    "fully quit Chrome, then run ZigZag Sniper again."
+                )
+                logging.warning(f"⚠️ {msg}")
+                _notify_user(msg)
+            else:
+                logging.info(
+                    "ℹ️ Chrome is already open and the extension is already loaded from a "
+                    "previous run — starting the engine without touching Chrome."
+                )
+            return
+
+        base_dir = _extension_dir()
+        profile_name = _find_pocketoption_profile_name()
+        url = "https://pocketoption.com/en/cabinet/demo-quick-high-low/"
+
+        # Chrome's own internal startup chatter (GPU/EGL driver warnings,
+        # the GoogleUpdater helper checking in, font-registry messages,
+        # etc.) would otherwise print straight into this engine's own
+        # terminal/log, since a launched child process inherits its
+        # parent's output streams by default. None of that is ours to show
+        # — discard it.
+        devnull = subprocess.DEVNULL
+        # Detach Chrome into its own session (POSIX) / process group
+        # (Windows) so it keeps running independently of this engine —
+        # confirmed (2026-12-27) that without this, stopping the engine
+        # (Ctrl+C) was also killing the Chrome window it had opened, since
+        # it was still tied to the same terminal session.
+        popen_kwargs = {"stdout": devnull, "stderr": devnull}
+        if sys.platform.startswith("win"):
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        if sys.platform == "darwin":
+            # Launch Chrome's actual program file directly rather than going
+            # through the 'open' command — 'open -na ... --args ...' was
+            # found (2026-12-27) to unreliably forward a trailing URL
+            # argument on some setups. Launching the real binary directly is
+            # the same reliable approach already used below on Windows.
+            mac_chrome_binary = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+            if os.path.isfile(mac_chrome_binary):
+                subprocess.Popen([
+                    mac_chrome_binary,
+                    f"--profile-directory={profile_name}",
+                    url,
+                ], **popen_kwargs)
+            else:
+                # Rare: Chrome installed somewhere nonstandard. Fall back to
+                # the old wrapper rather than fail outright.
+                subprocess.Popen([
+                    "open", "-na", "Google Chrome", "--args",
+                    f"--profile-directory={profile_name}",
+                    url,
+                ], **popen_kwargs)
+        elif sys.platform.startswith("win"):
+            chrome_path = (
+                shutil.which("chrome.exe") or shutil.which("chrome")
+                or r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+            )
+            subprocess.Popen([
+                chrome_path,
+                f"--profile-directory={profile_name}",
+                url,
+            ], **popen_kwargs)
+        else:
+            logging.warning("⚠️ Chrome auto-launch skipped — unsupported platform.")
+            return
+
+        if first_time:
+            logging.info(f"🌐 Chrome launched on profile '{profile_name}'.")
+            _notify_user(
+                "ZigZag Sniper is open. One-time setup needed on this computer: go to "
+                "chrome://extensions, turn on 'Developer mode' (top right), click "
+                "'Load unpacked', and select the 'Extension' folder sitting next to this "
+                f"program ({base_dir}). After this one time, it stays loaded automatically "
+                "and this message won't show again."
+            )
+            _mark_extension_loaded()
+        else:
+            logging.info(f"🌐 Chrome launched on profile '{profile_name}'.")
+    except Exception as e:
+        logging.warning(f"⚠️ Could not auto-launch Chrome ({e}) — open it manually if needed.")
 
 
 async def main():
@@ -4499,12 +4801,16 @@ async def main():
     await asyncio.Event().wait()
 
 if __name__ == "__main__":
-    # NOTE: this build has no Chrome-automation of any kind — no auto-launch,
-    # no profile scanning, no Developer Mode flipping. It only runs the
-    # trading engine itself. Open Chrome and the PocketOption page yourself,
-    # and load the extension the normal way (chrome://extensions ->
-    # Developer mode -> Load unpacked), same as before any of that
-    # automation work started.
+    if _engine_already_running():
+        # Another copy is already up and serving — just open Chrome for the
+        # user (same as double-clicking used to via the old launcher
+        # script) and exit, instead of starting a second server on top of
+        # the one already running.
+        logging.info("ℹ️ Engine already running — opening Chrome only, not starting a second copy.")
+        _launch_chrome_with_extension()
+        sys.exit(0)
+
+    _launch_chrome_with_extension()
     try:
         asyncio.run(main())
     except (KeyboardInterrupt, SystemExit):
