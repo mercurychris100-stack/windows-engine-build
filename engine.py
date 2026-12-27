@@ -246,6 +246,14 @@ state = {
     "shadow_tick_momentum_fired": {},   # Per asset — bar start-time the tick-momentum
                                          # shadow strategy already fired on this bar,
                                          # so it only ever fires once per forming bar.
+
+    # --- SINGLE-TAB LOCK (added 2026-12-26) --- Every PocketOption tab/
+    # profile/browser on this machine talks to this SAME local engine, so
+    # this is the one place that can actually enforce "only one tab drives
+    # the bot at a time." See handle_request()'s lock check, right after
+    # it parses the incoming action.
+    "active_tab_id": None,
+    "active_tab_last_seen": 0,
     "recent_trades": deque(maxlen=20),  # Signatures of the last trades placed — used to tell
                                          # an in-flight trade apart from identical earlier ones
                                          # when its result is looked up on the page
@@ -3548,21 +3556,10 @@ async def strategy_loop():
                                 state["last_trade_time"] = current_time
                                 state["is_trading"] = True
 
-                                # --- STEP-4 DIRECTION OVERRIDE (added 2026-12-25) ---
-                                # On Smart Stake recovery step 4 (the 5th trade in a
-                                # losing sequence) only, place the OPPOSITE direction
-                                # of whatever the normal signal computed. Every other
-                                # step is untouched. Requested explicitly; the data we
-                                # checked beforehand actually argued against this (step
-                                # 4 was already running at/above 50% the normal way),
-                                # but it's being added as asked.
+                                # Step-4 direction override added 2026-12-25 has been
+                                # reversed as requested on 2026-12-26 — every step,
+                                # including step 4, now trades the normal signal again.
                                 executed_signal = signal
-                                if state["current_step"] == 4:
-                                    executed_signal = "put" if str(signal).lower() in ("call", "buy", "up") else "call"
-                                    logging.info(
-                                        f"🔄 STEP-4 OVERRIDE: signal was {signal.upper()} on {asset_str}, "
-                                        f"placing {executed_signal.upper()} instead (step-4 flip rule)."
-                                    )
 
                                 logging.info(f"🎯 SIGNAL: {signal.upper()} | {chart_tf}s HA bar (HTF {htf_agreement}) | {state.get('duration', chart_tf)}s expiry | Level: {state['current_step'] + 1} | Stake: ${stake}")
                                 log_activity(f"TRADE FIRED: {executed_signal.upper()} on {asset_str} — Step {state['current_step'] + 1}, ${stake}", category="trade", asset=asset_str, cycle=state.get("trade_cycle_id", 0))
@@ -3669,12 +3666,35 @@ async def strategy_loop():
         await asyncio.sleep(0.05) # Stabilized to 50ms polling to avoid overloading local CPU threads
 
 
+TAB_LOCK_TIMEOUT_SECONDS = 8   # a tab that hasn't polled in this long is
+                                # treated as closed/gone, freeing the lock
+
 async def handle_request(request):
     global state
     try:
         data = await request.json()
         action = data.get('action')
-        
+
+        # --- SINGLE-TAB LOCK --- every PocketOption tab, in any profile, on
+        # this whole machine, talks to this one engine — so this is the only
+        # place "only one tab drives the bot" can actually be enforced. A tab
+        # without a tab_id (an older/different caller) is let through
+        # unlocked rather than risk breaking it.
+        incoming_tab_id = data.get('tab_id')
+        if incoming_tab_id:
+            now_ts = time.time()
+            active_id = state.get("active_tab_id")
+            last_seen = state.get("active_tab_last_seen", 0)
+            is_stale = (now_ts - last_seen) > TAB_LOCK_TIMEOUT_SECONDS
+            if active_id is None or active_id == incoming_tab_id or is_stale:
+                state["active_tab_id"] = incoming_tab_id
+                state["active_tab_last_seen"] = now_ts
+            else:
+                return web.json_response({
+                    "locked": True,
+                    "message": "ZigZag Sniper is already active on another PocketOption tab or Chrome profile. Close that one to use this tab instead.",
+                })
+
         # Helper to prevent 'NoneType' crashes
         def safe_int(val, default=0):
             try:
@@ -4458,6 +4478,8 @@ def _enforce_local_only_bind(host: str) -> str:
         )
     return host
 
+
+
 async def main():
     app = web.Application()
     cors = aiohttp_cors.setup(app, defaults={"*": aiohttp_cors.ResourceOptions(allow_credentials=True, expose_headers="*", allow_headers="*")})
@@ -4477,7 +4499,13 @@ async def main():
     await asyncio.Event().wait()
 
 if __name__ == "__main__":
-    try: 
+    # NOTE: this build has no Chrome-automation of any kind — no auto-launch,
+    # no profile scanning, no Developer Mode flipping. It only runs the
+    # trading engine itself. Open Chrome and the PocketOption page yourself,
+    # and load the extension the normal way (chrome://extensions ->
+    # Developer mode -> Load unpacked), same as before any of that
+    # automation work started.
+    try:
         asyncio.run(main())
-    except (KeyboardInterrupt, SystemExit): 
+    except (KeyboardInterrupt, SystemExit):
         sys.exit(0)
