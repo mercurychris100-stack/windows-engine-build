@@ -126,6 +126,15 @@ const initZigZagBot = () => {
         }));
     };
 
+    // How many of the 20 multiplier boxes are currently unlocked/visible.
+    // Starts at 10 (same as the old fixed 10-box grid) and grows by 2 per
+    // "+" click, up to 20. Smart Stake can also push this up on its own
+    // (see applyUnlockedBoxCount's caller in the STATUS poll below) if
+    // LEVELS is set higher than whatever's currently unlocked. Declared
+    // here, ahead of loadSavedData()/applyUnlockedBoxCount() below, since
+    // both read it on this very first call.
+    let unlockedBoxCount = 10;
+
     const botUI = document.createElement('div');
     botUI.id = 'zigzagbot_container';
     botUI.style.cssText = `position: fixed; top: 20px; left: 20px; width: 340px; background: #0a0a0a; color: white; font-family: sans-serif; padding: 12px; border: 1px solid #333; z-index: 2147483647; border-radius: 8px; box-shadow: 0px 10px 30px rgba(0,0,0,0.5); font-size: 11px; user-select: none;`;
@@ -199,8 +208,8 @@ const initZigZagBot = () => {
         <div style="font-size:10px; color:#00ff88; font-weight:bold; margin-bottom:8px; text-align:center;">SMART STAKE SETUP</div>
         <div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px; margin-bottom:8px;">
             <div>
-                <label style="font-size:9px; color:#ffcc00; display:block; font-weight:bold; margin-bottom:2px;">LEVELS (2-11)</label>
-                <input type="number" id="ss_levels" value="8" min="2" max="11" style="width:85%; background:#000; color:#fff; border:1px solid #444; padding:5px; font-size:10px; border-radius:4px; outline:none;">
+                <label style="font-size:9px; color:#ffcc00; display:block; font-weight:bold; margin-bottom:2px;">LEVELS (2-21)</label>
+                <input type="number" id="ss_levels" value="8" min="2" max="21" style="width:85%; background:#000; color:#fff; border:1px solid #444; padding:5px; font-size:10px; border-radius:4px; outline:none;">
             </div>
             <div>
                 <label style="font-size:9px; color:#ffcc00; display:block; font-weight:bold; margin-bottom:2px;">BASE STAKE $</label>
@@ -227,16 +236,29 @@ const initZigZagBot = () => {
         <button id="ss_affirm" style="width:100%; padding:10px; background:#00ff88; color:black; border:none; font-weight:bold; cursor:pointer; border-radius:5px; font-size:11px;">AFFIRM</button>
       </div>
 
-      <div id="multiplier_grid" style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 12px;">
-          ${Array.from({length: 10}).map((_, i) => `
-              <div class="m-box" id="box_container_${i}" style="display:flex; align-items:center; background:#111; padding:4px; border-radius:4px; border:1px solid #222; transition: all 0.3s ease; position:relative;">
-                  <span style="font-size:8px; color:#666; width:15px;">${i + 1}</span>
-                  <input type="number" step="0.1" id="m_${i}" class="mult-input" placeholder="1.0" style="width:100%; background:transparent; color:#fff; border:none; padding:4px; font-size:12px; text-align:center; font-weight:bold; outline:none;">
-                  <span id="m_ssdisplay_${i}" style="display:none; position:absolute; left:19px; right:3px; top:2px; bottom:2px; background:transparent; color:#fff; font-size:12px; font-weight:bold; text-align:center; line-height:22px; border-radius:3px; pointer-events:none;"></span>
-                  <span id="m_current_${i}" class="zz-blink-c" style="display:none; position:absolute; right:3px; top:1px; font-size:13px; line-height:1; color:#3399ff; font-weight:bold; text-shadow:0 0 4px rgba(51,153,255,0.8);">C</span>
-                  <span id="m_end_${i}" style="display:none; position:absolute; right:3px; bottom:1px; font-size:9px; line-height:1; color:#ff4d4d; font-weight:bold; text-shadow:0 0 4px rgba(255,77,77,0.7);">END</span>
-              </div>
-          `).join('')}
+      <!-- WHEEL (added 2026-12-29): fixed-height scrollable viewport so the
+           panel's footprint never grows no matter how many of the 20 boxes
+           are unlocked — same idea as a picker wheel, scroll up/down to see
+           the rest instead of the extension getting taller. Always holds
+           all 20 boxes in the DOM (so IDs/overlays/listeners never need to
+           be rebuilt); boxes past unlockedBoxCount are just display:none
+           until the + button reveals them. Height is 5 rows (10 boxes) —
+           the same amount that used to be shown statically before this. -->
+      <div id="multiplier_scroll" style="max-height: 168px; overflow-y: auto; margin-bottom: 8px; scroll-behavior: smooth;">
+          <div id="multiplier_grid" style="display: grid; grid-template-columns: 1fr 1fr; gap: 6px;">
+              ${Array.from({length: 20}).map((_, i) => `
+                  <div class="m-box" id="box_container_${i}" style="display:flex; align-items:center; background:#111; padding:4px; border-radius:4px; border:1px solid #222; transition: all 0.3s ease; position:relative;">
+                      <span style="font-size:8px; color:#666; width:15px;">${i + 1}</span>
+                      <input type="number" step="0.1" id="m_${i}" name="zz_mult_box_${i}" class="mult-input" placeholder="1.0" autocomplete="off" data-lpignore="true" data-form-type="other" style="width:100%; background:transparent; color:#fff; border:none; padding:4px; font-size:12px; text-align:center; font-weight:bold; outline:none; -moz-appearance:textfield;">
+                      <span id="m_ssdisplay_${i}" style="display:none; position:absolute; left:19px; right:3px; top:2px; bottom:2px; background:transparent; color:#fff; font-size:12px; font-weight:bold; text-align:center; line-height:22px; border-radius:3px; pointer-events:none;"></span>
+                      <span id="m_current_${i}" class="zz-blink-c" style="display:none; position:absolute; right:3px; top:1px; font-size:13px; line-height:1; color:#3399ff; font-weight:bold; text-shadow:0 0 4px rgba(51,153,255,0.8);">C</span>
+                      <span id="m_end_${i}" style="display:none; position:absolute; right:3px; bottom:1px; font-size:9px; line-height:1; color:#ff4d4d; font-weight:bold; text-shadow:0 0 4px rgba(255,77,77,0.7);">END</span>
+                  </div>
+              `).join('')}
+          </div>
+      </div>
+      <div id="add_boxes_wrap" style="text-align:center; margin-bottom: 12px;">
+          <button id="add_boxes_btn" title="Show 2 more levels (up to 20)" style="width:100%; padding:5px; background:#111; color:#00ff88; border:1px dashed #333; font-weight:bold; cursor:pointer; border-radius:5px; font-size:13px;">+</button>
       </div>
 
       <div style="display: flex; gap: 6px;">
@@ -278,10 +300,45 @@ const initZigZagBot = () => {
         .zz-blink-c {
             animation: zz_blink 0.9s step-start infinite;
         }
+        /* Added 2026-12-29 — hides the native up/down spinner on the
+           multiplier number inputs. Chrome renders these right where the
+           read-only ratio overlay's text sits, so on a box the browser also
+           decides to autofill (easy to trigger on a brand-new input id it's
+           never seen before — exactly what boxes 11-20 are, being new this
+           session), the spinner plus the autofill highlight plus our own
+           overlay number could all visually stack in the same small box,
+           looking like colliding/doubled digits. */
+        .mult-input::-webkit-outer-spin-button,
+        .mult-input::-webkit-inner-spin-button {
+            -webkit-appearance: none;
+            margin: 0;
+        }
     `;
     document.head.appendChild(tickerStyle);
 
     loadSavedData();
+    applyUnlockedBoxCount();
+    document.getElementById('add_boxes_btn').onclick = (ev) => {
+        unlockedBoxCount = Math.min(20, unlockedBoxCount + 2);
+        applyUnlockedBoxCount();
+        // Click feedback (added 2026-12-29) — a quick green flash + press-down
+        // so clicking it actually feels like it registered, instead of nothing
+        // visibly happening until you notice new boxes appeared below.
+        const btn = ev.currentTarget;
+        if (btn) {
+            btn.style.transition = 'none';
+            btn.style.background = '#00ff88';
+            btn.style.color = '#000';
+            btn.style.transform = 'scale(0.96)';
+            setTimeout(() => {
+                btn.style.transition = 'background 0.3s ease, color 0.3s ease, transform 0.15s ease';
+                btn.style.background = '#111';
+                btn.style.color = '#00ff88';
+                btn.style.transform = 'scale(1)';
+            }, 120);
+        }
+    };
+
     // Typing or pasting in the box means "use mine". An empty box goes back to automatic.
     document.getElementById('token').addEventListener('input', (ev) => {
         const v = ev.target.value.trim();
@@ -374,6 +431,32 @@ const initZigZagBot = () => {
     let engineSyncedAlerted = false;
     let payoutStableSeconds = 0;
     let lastComputedPayout = 0; // This cycle's final scraped-vs-websocket decision, sent to the engine on the NEXT poll
+
+    // --- MULTIPLIER WHEEL (added 2026-12-29) ---
+    // applyUnlockedBoxCount() itself lives here as a function declaration,
+    // which is hoisted and safe to call from anywhere in this scope — but
+    // unlockedBoxCount is declared separately, right where botUI is built
+    // (before loadSavedData()/applyUnlockedBoxCount() are first called),
+    // because a `let` is NOT safe to read before ITS OWN line has run
+    // (temporal dead zone). It used to sit here instead, after its first
+    // caller — that threw "Cannot access 'unlockedBoxCount' before
+    // initialization" on every page load, which killed the whole init
+    // function partway through, before the drag-handle listener or the
+    // status-polling loop were ever reached. Fixed 2026-12-29.
+    function applyUnlockedBoxCount() {
+        for (let i = 0; i < 20; i++) {
+            const box = document.getElementById(`box_container_${i}`);
+            if (box) box.style.display = (i < unlockedBoxCount) ? 'flex' : 'none';
+        }
+        const btn = document.getElementById('add_boxes_btn');
+        const wrap = document.getElementById('add_boxes_wrap');
+        if (wrap) wrap.style.display = (unlockedBoxCount >= 20) ? 'none' : 'block';
+        if (btn) btn.disabled = unlockedBoxCount >= 20;
+    }
+    // Last current_step seen — used only to detect the moment a cycle resets
+    // back to 0 (win, or a fresh SYNC), so the wheel can scroll back to the
+    // top automatically instead of staying wherever a long recovery run left it.
+    let lastSeenStep = 0;
 
     // Rolling activity-log mirror — the content-script half of the pipeline
     // for a future "ad board"-style moving ticker. The engine only sends
@@ -1010,8 +1093,27 @@ const initZigZagBot = () => {
                     
                     const autoSwitchEnabled = document.getElementById('autoswitch_toggle')?.checked !== false;
 
+                    // FIX (2026-12-30): a pause for "this asset doesn't offer
+                    // this expiry" (IncorrectExpTime) is a DIFFERENT pause
+                    // reason from low payout — isBelowMinimum stays false for
+                    // it, since payout itself is usually fine. The AUTO ASSET
+                    // SWITCH block below used to be gated on isBelowMinimum
+                    // alone, so this pause reason never triggered a rescan at
+                    // all, despite the engine's own pause message promising
+                    // "it'll now skip this asset+expiry combo and try another
+                    // asset" — nothing was actually wired up to do that. This
+                    // is exactly what left the bot stuck on AUDCAD_otc after
+                    // 23:00:10 in the Dec 29-30 session: one real auto-switch
+                    // (payout-driven) happened, then it landed on an asset
+                    // that refused the configured expiry, and from then on
+                    // every later low-payout dip got a pause/resume cycle but
+                    // never another switch attempt.
+                    const pausedForBadExpiry = !!(d.is_paused && d.last_refusal && d.last_refusal.code === 'IncorrectExpTime');
+
                     if (isWaitingToStabilize) {
                         if (watchEl) watchEl.innerText = `CONFIRMING STABILITY (${10 - payoutStableSeconds}s)...`;
+                    } else if (pausedForBadExpiry && autoSwitchEnabled) {
+                        if (watchEl) watchEl.innerText = `ASSET DOESN'T SUPPORT THIS EXPIRY — LOOKING FOR ANOTHER ASSET...`;
                     } else if (isBelowMinimum && !autoSwitchEnabled) {
                         if (watchEl) watchEl.innerText = `LOW PAYOUT — AUTO-SWITCH OFF, WAITING...`;
                     } else if (isBelowMinimum && payoutLowSince > 0) {
@@ -1037,31 +1139,40 @@ const initZigZagBot = () => {
                         // blocked AUTO_RESUME from ever clearing it later,
                         // even once payout genuinely recovered.
                         if (!d.is_paused && !payoutAlerted) fetch(API_URL, { method: "POST", body: JSON.stringify({action: 'AUTO_PAUSE'}) });
+                    }
 
-                        // --- AUTO ASSET SWITCH ---
-                        // Gives the ORIGINAL asset a full 10 minutes of being
-                        // continuously below minimum before even considering
-                        // jumping elsewhere — a brief dip doesn't trigger this,
-                        // only a payout that genuinely isn't coming back soon.
-                        // Once that 10-minute mark passes, look at every other
-                        // pair in the SAME category (pinned at sync time — OTC
-                        // stays OTC, non-OTC stays non-OTC) and jump to whichever
-                        // one already has an acceptable payout right now.
-                        // Throttled to once every 5s after that so this doesn't
-                        // hammer the engine every single 1s poll while nothing
-                        // better exists yet. Silently does nothing if manually
-                        // paused (engine double-checks this too) or if the
-                        // page's asset-list panel isn't open/visible to scrape.
-                        // Demo-only for now — on live we trust the websocket
-                        // payout directly and haven't built a live-safe way
-                        // to scan other assets without DOM-scraping yet.
-                        // Gated on the AS (Auto-Switch) toggle — some people
-                        // only ever want to trade one specific asset and
-                        // would rather just sit paused than have the bot
-                        // wander off to a different pair.
-                        const nowTs = Date.now();
-                        const waitedLongEnough = payoutLowSince > 0 && (nowTs - payoutLowSince) >= AUTO_SWITCH_WAIT_MS;
-                        if (autoSwitchEnabled && d.is_demo !== false && waitedLongEnough && !d.manual_pause && syncedCategoryIsOtc !== null && (nowTs - lastAutoSwitchAttempt) > 5000) {
+                    // --- AUTO ASSET SWITCH ---
+                    // Gives the ORIGINAL asset a full 10 minutes of being
+                    // continuously below minimum before even considering
+                    // jumping elsewhere — a brief dip doesn't trigger this,
+                    // only a payout that genuinely isn't coming back soon.
+                    // Once that 10-minute mark passes, look at every other
+                    // pair in the SAME category (pinned at sync time — OTC
+                    // stays OTC, non-OTC stays non-OTC) and jump to whichever
+                    // one already has an acceptable payout right now.
+                    // Throttled to once every 5s after that so this doesn't
+                    // hammer the engine every single 1s poll while nothing
+                    // better exists yet. Silently does nothing if manually
+                    // paused (engine double-checks this too) or if the
+                    // page's asset-list panel isn't open/visible to scrape.
+                    // Demo-only for now — on live we trust the websocket
+                    // payout directly and haven't built a live-safe way
+                    // to scan other assets without DOM-scraping yet.
+                    // Gated on the AS (Auto-Switch) toggle — some people
+                    // only ever want to trade one specific asset and
+                    // would rather just sit paused than have the bot
+                    // wander off to a different pair.
+                    //
+                    // FIX (2026-12-30): now also runs for pausedForBadExpiry,
+                    // not just isBelowMinimum — a bad-expiry pause skips the
+                    // whole 10-minute "give it a chance to recover" wait,
+                    // since there's nothing to wait for: PocketOption will
+                    // refuse that exact asset+duration combo every time, so
+                    // there's no reason to sit on it. Still throttled by the
+                    // same 5s lastAutoSwitchAttempt gate either way.
+                    const nowTs = Date.now();
+                    const waitedLongEnough = payoutLowSince > 0 && (nowTs - payoutLowSince) >= AUTO_SWITCH_WAIT_MS;
+                    if ((isBelowMinimum || pausedForBadExpiry) && autoSwitchEnabled && d.is_demo !== false && (waitedLongEnough || pausedForBadExpiry) && !d.manual_pause && syncedCategoryIsOtc !== null && (nowTs - lastAutoSwitchAttempt) > 5000) {
                             lastAutoSwitchAttempt = nowTs;
 
                             // The list has to actually be OPENED before there's
@@ -1108,6 +1219,27 @@ const initZigZagBot = () => {
                                     // reflect what the engine actually switched
                                     // to, instead of going stale.
                                     if (resp && resp.status === 'ok' && resp.active_asset) {
+                                        // BUG FIX 2026-12-29: without this, payoutAlerted
+                                        // stays true forever after the FIRST auto-switch
+                                        // this session (it's only ever set back to false
+                                        // here, on a manual switch, or on a fresh SYNC) —
+                                        // which silently disables every auto-switch after
+                                        // the first one. AUTO_PAUSE only fires when
+                                        // !payoutAlerted (see the block above), and the
+                                        // engine refuses AUTO_SWITCH_ASSET unless it's
+                                        // already paused — so with payoutAlerted stuck
+                                        // true, the second low-payout event of the
+                                        // session never re-pauses, is_paused never goes
+                                        // true again, and every later AUTO_SWITCH_ASSET
+                                        // call gets "Not paused — nothing to do." back
+                                        // (still status:'ok', just missing active_asset,
+                                        // so this very block never even runs again,
+                                        // which is why it looked like it had simply
+                                        // stopped trying). Reset it here exactly like the
+                                        // manual-switch button already does, so each
+                                        // switch re-arms detection of a fresh low-payout
+                                        // event on whatever asset we just landed on.
+                                        payoutAlerted = false;
                                         const manualIn = document.getElementById('manual_asset');
                                         if (manualIn) manualIn.value = best.label;
                                         // Click-select the new asset on the page —
@@ -1134,7 +1266,6 @@ const initZigZagBot = () => {
                             // or not a candidate was found — otherwise the panel
                             // is left sitting open over the BUY/SELL buttons.
                             if (weOpenedItForScan) closeAssetListIfOpen();
-                        }
                     }
                 }
                 else {
@@ -1182,11 +1313,23 @@ const initZigZagBot = () => {
                         if (Array.isArray(d.multipliers)) {
                             document.querySelectorAll('.mult-input').forEach((inp, idx) => {
                                 inp.disabled = true;
-                                // Hide the real input's own text (not just its
-                                // value) so it can't ever render underneath
-                                // the overlay at the same time — only one
-                                // number should be visible at once.
+                                // Fixed 2026-12-30: `color: transparent` alone
+                                // was NOT actually hiding the real input in
+                                // every case — Chrome can still paint a
+                                // disabled/autofilled number input's text (and
+                                // its native spin-button arrows) using its own
+                                // internal fill color, which color:transparent
+                                // doesn't override, letting the real "1.00"
+                                // value show through right next to the overlay
+                                // number on boxes 11-20 (new this session, so
+                                // more likely to get autofill-guessed). opacity
+                                // hides the WHOLE element — text, background,
+                                // spin buttons, any autofill tint — with
+                                // nothing left that can show through, while the
+                                // overlay span (painted after it, position:
+                                // absolute) stays fully visible on top.
                                 inp.style.color = 'transparent';
+                                inp.style.opacity = '0';
                                 const disp = document.getElementById(`m_ssdisplay_${idx}`);
                                 if (disp && d.multipliers[idx] !== undefined) {
                                     disp.textContent = Number(d.multipliers[idx]).toFixed(2);
@@ -1197,25 +1340,94 @@ const initZigZagBot = () => {
                     } else {
                         ssPanel.style.display = 'none';
                         ssGrid.style.display = 'grid';
-                        document.querySelectorAll('.mult-input').forEach(inp => { inp.disabled = false; inp.style.color = '#fff'; });
+                        document.querySelectorAll('.mult-input').forEach(inp => { inp.disabled = false; inp.style.color = '#fff'; inp.style.opacity = '1'; });
                         document.querySelectorAll('[id^="m_ssdisplay_"]').forEach(disp => { disp.style.display = 'none'; });
                     }
                 }
 
-                // The grid is ALWAYS exactly 10 boxes, regardless of LEVELS — never
-                // hidden/shrunk. LEVELS only matters for the red END mark below: it
-                // tells us which box index is "one past" whatever LEVELS currently
-                // allows, so that box can still be shown (lit green, same as always)
-                // with an END warning on it, instead of being hidden entirely.
+                // The grid holds up to 20 boxes now (2026-12-29) — never hidden/
+                // shrunk once unlocked, same as before. LEVELS only matters for
+                // the red END mark below: it tells us which box index is "one
+                // past" whatever LEVELS currently allows, so that box can still
+                // be shown (lit green, same as always) with an END warning on
+                // it, instead of being hidden entirely.
                 let liveLevels = parseInt(document.getElementById('ss_levels')?.value);
                 if (isNaN(liveLevels) || liveLevels < 2) liveLevels = 2;
-                if (liveLevels > 11) liveLevels = 11;
+                if (liveLevels > 21) liveLevels = 21;
+
+                // Smart Stake needs liveLevels - 1 boxes to have somewhere to
+                // display its overlay — auto-unlock enough of the wheel for
+                // that even if the user never clicked "+" themselves (rounded
+                // up to the nearest pair, same granularity "+" moves in).
+                const boxesNeeded = Math.min(20, Math.ceil((liveLevels - 1) / 2) * 2);
+                if (boxesNeeded > unlockedBoxCount) {
+                    unlockedBoxCount = boxesNeeded;
+                    applyUnlockedBoxCount();
+                }
+
+                // Wheel auto-scroll: bring whichever box is in play (CURRENT or
+                // NEXT) into view inside the fixed-height scroll container,
+                // instead of leaving the trader to scroll down manually mid-run
+                // to see where the ladder actually is. On a fresh cycle (a win,
+                // or a brand-new SYNC resetting current_step back to 0) scroll
+                // back to the top so box 1/2 are what's visible again, same as
+                // the very start of a session.
+                // Fixed 2026-12-29: scrollIntoView({block:'nearest'}) on just
+                // the CURRENT box only guarantees THAT box is visible — on a
+                // deep loss streak it could end up pinned at the very bottom
+                // edge of the viewport, pushing the NEXT (green, about-to-be-
+                // used) box below the fold, exactly backwards from the point
+                // of the spotlight. Now it anchors on whichever of the two is
+                // EARLIER (current if it exists, else next) and scrolls it to
+                // the TOP of the viewport instead — since current and next
+                // are always at most one row apart and the container shows 5
+                // rows, anchoring the earlier one at the top guarantees the
+                // later one is still inside the visible window underneath it.
+                const scrollWrap = document.getElementById('multiplier_scroll');
+                if (scrollWrap) {
+                    if (d.current_step === 0 && lastSeenStep !== 0) {
+                        scrollWrap.scrollTo({ top: 0, behavior: 'smooth' });
+                    } else if (d.is_running && d.current_step > 0) {
+                        const anchorIdx = Math.min(19, d.current_step - 1); // CURRENT box (NEXT is always right after it)
+                        const anchorBox = document.getElementById(`box_container_${anchorIdx}`);
+                        if (anchorBox) {
+                            const wrapRect = scrollWrap.getBoundingClientRect();
+                            const boxRect = anchorBox.getBoundingClientRect();
+                            const delta = boxRect.top - wrapRect.top;
+                            // Only move if it's not already at (or past) the top —
+                            // avoids a tiny jitter/re-scroll fight every poll tick
+                            // once it's already correctly positioned.
+                            if (Math.abs(delta) > 2) {
+                                scrollWrap.scrollTo({ top: scrollWrap.scrollTop + delta, behavior: 'smooth' });
+                            }
+                        }
+                    }
+                }
+                lastSeenStep = d.current_step;
 
                 document.querySelectorAll('.m-box').forEach((box, index) => {
                     const input = document.getElementById(`m_${index}`);
-                    const val = parseFloat(input ? input.value : 1);
+                    const rawVal = parseFloat(input ? input.value : 1);
                     const cDot = document.getElementById(`m_current_${index}`);
                     const endMark = document.getElementById(`m_end_${index}`);
+
+                    // Added 2026-12-29: while Smart Stake is actually driving
+                    // (affirmed), the REAL .mult-input boxes are disabled and
+                    // often just plain empty — you never typed a manual
+                    // number into most of them, Smart Stake's own overlay is
+                    // what's shown instead. Reading that empty real value as
+                    // "val <= 0" below used to paint a dim reddish border on
+                    // any box you hadn't personally typed into, even though
+                    // Smart Stake had already worked out a perfectly good,
+                    // positive stake for it — a false "something's wrong
+                    // here" signal with nothing actually wrong. Smart Stake
+                    // math always produces a positive multiplier by
+                    // construction, so once it's affirmed, treat every box
+                    // as valid for coloring purposes and let the overlay
+                    // number (not this invisible one) be the only thing you
+                    // actually read.
+                    const smartStakeActive = !!(d.smart_stake_enabled && d.smart_stake_affirmed);
+                    const val = smartStakeActive ? 1 : rawVal;
 
                     // NEXT (green): the box whose multiplier would be used if the
                     // trade in play right now also loses — unchanged from before,
@@ -1223,8 +1435,8 @@ const initZigZagBot = () => {
                     // very last configured step (current_step === levels - 1), this
                     // naturally lands one box past what LEVELS actually allows —
                     // which is exactly the box the END mark belongs on. At the
-                    // absolute max (levels=11), current_step can reach 11, which is
-                    // past all 10 boxes that exist — so nothing lights up at all,
+                    // absolute max (levels=21), current_step can reach 20, which is
+                    // one past the last box index (19) — nothing lights up at all,
                     // same as "there's nothing left to warn about."
                     const isNext = (index === d.current_step && d.is_running);
                     // CURRENT: the box whose multiplier was already applied to
@@ -1388,7 +1600,7 @@ const initZigZagBot = () => {
         } else {
             document.getElementById('smart_stake_panel').style.display = 'none';
             document.getElementById('multiplier_grid').style.display = 'grid';
-            document.querySelectorAll('.mult-input').forEach(i => { i.disabled = false; i.style.color = '#fff'; });
+            document.querySelectorAll('.mult-input').forEach(i => { i.disabled = false; i.style.color = '#fff'; i.style.opacity = '1'; });
             document.querySelectorAll('[id^="m_ssdisplay_"]').forEach(disp => { disp.style.display = 'none'; });
         }
     };
@@ -1439,9 +1651,19 @@ const initZigZagBot = () => {
         errEl.innerText = '';
 
         const levels = parseInt(document.getElementById('ss_levels').value);
-        if (isNaN(levels) || levels < 2 || levels > 11) {
-            errEl.innerText = "Levels must be between 2 and 11.";
+        if (isNaN(levels) || levels < 2 || levels > 21) {
+            errEl.innerText = "Levels must be between 2 and 21.";
             return;
+        }
+        // Make sure enough boxes are unlocked for the overlay this Affirm is
+        // about to populate, same rounding the auto-unlock in the STATUS poll
+        // uses — otherwise a high LEVELS pick could affirm fine but have
+        // nowhere on the wheel to actually show some of its ratios until the
+        // next poll tick catches up.
+        const boxesForAffirm = Math.min(20, Math.ceil((levels - 1) / 2) * 2);
+        if (boxesForAffirm > unlockedBoxCount) {
+            unlockedBoxCount = boxesForAffirm;
+            applyUnlockedBoxCount();
         }
         const mode = document.querySelector('input[name="ss_ladder_mode"]:checked').value;
         let profitMode = null;
@@ -1497,7 +1719,12 @@ const initZigZagBot = () => {
         if (reply.multipliers) {
             document.querySelectorAll('.mult-input').forEach((inp, idx) => {
                 inp.disabled = true;
+                // Same opacity fix as the STATUS poll block above (2026-12-30)
+                // — this is the immediate post-Affirm paint, before the first
+                // STATUS poll even lands, so it needs the exact same fix or
+                // the collision would flash here first regardless.
                 inp.style.color = 'transparent';
+                inp.style.opacity = '0';
                 const disp = document.getElementById(`m_ssdisplay_${idx}`);
                 if (disp && reply.multipliers[idx] !== undefined) {
                     disp.textContent = Number(reply.multipliers[idx]).toFixed(2);
