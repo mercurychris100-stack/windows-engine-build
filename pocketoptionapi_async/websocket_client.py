@@ -243,12 +243,31 @@ class AsyncWebSocketClient:
                         asset_type = asset_data[3]
                         payout_percentage = asset_data[5]  # Payout is at index 5
 
+                        # ADDED (2026-12-30): tradable (index 14) and the
+                        # allowed-expiries list (index 15, each a {"time": n}
+                        # dict) were never extracted here, so even once this
+                        # message gets routed at all (see the _process_message
+                        # fix above), engine.py's get_asset_tradability_info()
+                        # still had nothing to read for asset_tradable/
+                        # asset_allowed_expiries/duration_allowed. Indices
+                        # confirmed against a real captured payout payload,
+                        # same positions this same file already uses for
+                        # id/symbol/name/type/payout.
+                        asset_tradable = asset_data[14] if len(asset_data) > 14 else None
+                        raw_expirations = asset_data[15] if len(asset_data) > 15 else None
+                        asset_expirations = (
+                            [x.get("time") for x in raw_expirations if isinstance(x, dict)]
+                            if isinstance(raw_expirations, list) else None
+                        )
+
                         payout_info = {
                             "id": asset_id,
                             "symbol": asset_symbol,
                             "name": asset_name,
                             "type": asset_type,
                             "payout": payout_percentage,
+                            "tradable": asset_tradable,
+                            "expirations": asset_expirations,
                         }
                         logger.debug(f"Parsed payout info: {payout_info}")
                         # Emit an event with the parsed payout data
@@ -564,7 +583,31 @@ class AsyncWebSocketClient:
             logger.debug(f"Received message: {safe_msg_563}")
 
             # Handle different message types
-            if message.startswith("0") and "sid" in message:
+            # FIX (2026-12-30): "[[5,...]" (the payout/asset-info frame) was
+            # only ever parsed up in the `isinstance(message, bytes)` branch
+            # above — but every message we've actually seen arrives here as
+            # plain text, not bytes, so that branch never ran and this frame
+            # fell through this whole elif chain untouched every single time.
+            # _asset_info never got populated, and get_asset_tradability_info()
+            # in engine.py always returned (None, None, None) — the cause of
+            # asset_tradable/asset_type/asset_allowed_expiries/duration_allowed
+            # being blank in every signal_log.csv row. Mirrors the same
+            # int-first-element guard already used in the bytes branch above,
+            # so a stream update (whose first element is a string symbol, not
+            # an int id) still doesn't get misrouted here.
+            if message.startswith("[[5,"):
+                try:
+                    json_data = json.loads(message)
+                    if (isinstance(json_data, list) and len(json_data) > 0 and
+                            isinstance(json_data[0], list) and len(json_data[0]) > 5 and
+                            isinstance(json_data[0][0], int)):
+                        await self._handle_payout_message(message)
+                    else:
+                        await self._emit_event("json_data", json_data)
+                except json.JSONDecodeError:
+                    logger.debug(f"Non-JSON '[[5,' message: {message[:100]}...")
+
+            elif message.startswith("0") and "sid" in message:
                 await self.send_message("40")
 
             elif message == "2":

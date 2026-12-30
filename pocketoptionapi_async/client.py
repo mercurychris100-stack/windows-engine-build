@@ -94,6 +94,10 @@ class AsyncPocketOptionClient:
         self._server_time: Optional[ServerTime] = None
         self._event_callbacks: Dict[str, List[Callable]] = defaultdict(list)
         self.payouts: Dict[str, float] = {}  # Live asset payout map from WebSocket stream
+        # ADDED (2026-12-30): per-asset tradable/expirations/type cache, fed
+        # by _on_payout_update alongside self.payouts. Previously didn't
+        # exist at all, alongside the matching get_asset_info() method below.
+        self._asset_info: Dict[str, Dict[str, Any]] = {}
         self._stream_subscriptions: Dict[str, List[Callable]] = {}  # Persistent live-tick subscribers per asset
         # Setup event handlers for websocket messages
         self._setup_event_handlers()
@@ -628,6 +632,17 @@ class AsyncPocketOptionClient:
                 self._event_callbacks[event].remove(callback)
             except ValueError:
                 pass
+
+    def get_asset_info(self, asset: str) -> Optional[Dict[str, Any]]:
+        """
+        Get cached tradable/expirations/type/payout info for an asset.
+
+        ADDED (2026-12-30) — see the note in _on_payout_update() and the
+        _asset_info init in __init__. Returns None if nothing has been
+        received for this asset yet, same contract engine.py's
+        get_asset_tradability_info() already expects.
+        """
+        return self._asset_info.get(asset)
 
     @property
     def is_connected(self) -> bool:
@@ -1489,9 +1504,31 @@ class AsyncPocketOptionClient:
                     payout_float *= 100.0
 
                 self.payouts[symbol_str] = payout_float
-                
+
                 if self.enable_logging:
                     logger.debug(f"💹 Payout updated: {symbol_str} = {payout_float}%")
+
+                # ADDED (2026-12-30): this class never had an _asset_info
+                # cache or a get_asset_info() method at all — engine.py's
+                # get_asset_tradability_info() calls client.get_asset_info(),
+                # which raised AttributeError every single call, silently
+                # caught right there, always returning (None, None, None).
+                # That's the real reason asset_tradable/asset_type/
+                # asset_allowed_expiries/duration_allowed were blank in every
+                # signal_log.csv row — not a parsing bug downstream, there
+                # was simply nothing here to read from. tradable/expirations/
+                # type only reach this point at all because of the
+                # websocket_client.py fix (it used to get dropped before
+                # _on_payout_update ever saw it); capture them here too,
+                # alongside the payout this block already stores.
+                self._asset_info.setdefault(symbol_str, {})
+                if "tradable" in data:
+                    self._asset_info[symbol_str]["tradable"] = data.get("tradable")
+                if "expirations" in data:
+                    self._asset_info[symbol_str]["expirations"] = data.get("expirations")
+                if "type" in data:
+                    self._asset_info[symbol_str]["type"] = data.get("type")
+                self._asset_info[symbol_str]["payout"] = payout_float
 
         except Exception as e:
             if self.enable_logging:
