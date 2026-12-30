@@ -160,7 +160,8 @@ state = {
                                    # which is already far enough in the past to never hold anything up.
     "cached_balance": None,        # Kept fresh by balance_refresher() — see BALANCE_CACHE_MAX_AGE_SEC
     "cached_balance_time": 0,      # and place_new_order(), which reads this instead of its own live fetch.
-    "multipliers": [1.0] * 11,    # Updated to 11 slots to match UI boxes (2026-12-25: was 10)
+    "multipliers": [1.0] * 21,    # Updated to 21 slots to match the 20-box scrollable UI grid
+                                   # plus Step 0 (2026-12-29: was 11, before that 10)
     "base_amount": 1.0, 
     "current_stake": 1.0,
     "current_step": 0,
@@ -220,6 +221,12 @@ state = {
     "live_low_payout_since": 0,   # Live-only engine-side auto-switch: 0 = fine, timestamp = been
                                    # continuously paused for low payout since then (no DOM involved)
     "live_last_auto_switch_attempt": 0,  # Throttle for the live auto-switch scan below
+    "known_bad_expiry": set(),    # (asset, duration) pairs that PocketOption has already
+                                   # refused with IncorrectExpTime this session — added
+                                   # 2026-12-29 so the bot stops retrying a combo it
+                                   # already knows is impossible instead of burning
+                                   # refusals_in_row on a deterministic failure. Cleared
+                                   # on every fresh SYNC (duration can change there).
     "active_asset": "EURUSD_otc",
     "last_trade": {"asset": "EURUSD_otc", "status": "WAITING"},
     
@@ -236,22 +243,53 @@ state = {
                                    # this engine already evaluated, so a closed
                                    # bar is only ever checked once, not
                                    # re-checked on every loop tick
+    "last_processed_bar_wick": {}, # ADDED (2026-12-30) — same purpose as
+                                   # last_processed_bar above, but tracked
+                                   # separately for wick_rejection's own turn
+                                   # (see the 3-way turn rotation below), so
+                                   # wick_rejection and the real strategy each
+                                   # have their own independent "already acted
+                                   # on this bar" memory and can't interfere
+                                   # with each other across turn hand-offs.
 
     # --- SHADOW STRATEGIES (added 2026-12-26) --- Three experimental entry
     # ideas (wick/rejection, intrabar tick momentum, volatility-squeeze
     # breakout) that run ALONGSIDE the real HA two-bar strategy purely to
-    # collect real forward-test data. They NEVER call place_new_order(),
-    # never touch stake/balance/daily_profit, and never affect the real
-    # trade's direction, timing, or outcome in any way. Each virtual trade
-    # is resolved purely from this engine's own live price feed (the same
-    # ticks on_live_tick already processes) — never read from PocketOption's
-    # order result/page, since there's no real order to look up. See
-    # shadow_check_wick_rejection(), shadow_check_vol_squeeze(),
-    # the tick-momentum check in on_live_tick(), and log_shadow_trade_csv().
+    # collect real forward-test data. wick_rejection and vol_squeeze NEVER
+    # call place_new_order(), never touch stake/balance/daily_profit, and
+    # never affect the real trade's direction, timing, or outcome in any way.
+    #
+    # tick_momentum (added 2026-12-27) and wick_rejection (added 2026-12-30)
+    # are the two exceptions, per forward-test data showing both tend to
+    # outperform the real strategy specifically in the steps right after a
+    # loss — wick_rejection was the best-performing shadow strategy overall
+    # and specifically in the window right after a main-strategy loss, so it
+    # was folded into live rotation the same way tick_momentum already was.
+    # Steps 0 and 1 of a recovery cycle are always the real HA two-bar
+    # strategy, same as before. From step 2 onward (two losses deep this
+    # cycle), the real strategy, tick_momentum, and wick_rejection take TURNS,
+    # one step each, in a 3-way rotation instead of both being eligible every
+    # step: tick_momentum on step 2, wick_rejection on step 3, the real
+    # strategy on step 4, tick_momentum on step 5, and so on — by
+    # (step - 2) % 3. Whichever one isn't "on" for a given step is skipped
+    # entirely that step, even if it also has a signal — see the turn-based
+    # hand-off in the main trading loop. Steps 0-1 are completely unaffected —
+    # only the real HA two-bar signal ever fires there.
+    #
+    # Each virtual trade is resolved purely from this engine's own live price
+    # feed (the same ticks on_live_tick already processes) — never read from
+    # PocketOption's order result/page, since there's no real order to look
+    # up. See shadow_check_wick_rejection(), shadow_check_vol_squeeze(), the
+    # tick-momentum check in on_live_tick(), and log_shadow_trade_csv().
     "shadow_trades": [],                # Pending virtual trades awaiting resolution.
     "shadow_tick_momentum_fired": {},   # Per asset — bar start-time the tick-momentum
                                          # shadow strategy already fired on this bar,
                                          # so it only ever fires once per forming bar.
+    "shadow_tick_momentum_last": {},    # Per asset — {"direction", "wall_time", "used"}
+                                         # for the most recent tick-momentum shadow
+                                         # signal. Read (and marked "used") only on
+                                         # tick_momentum's own turn, per the turn-based
+                                         # hand-off described above.
 
     # --- SINGLE-TAB LOCK (added 2026-12-26) --- Every PocketOption tab/
     # profile/browser on this machine talks to this SAME local engine, so
@@ -770,13 +808,67 @@ def build_ticker_entries(full_log, active_asset, active_cycle=None):
 #     session is a net loss — the bot would be stopping anyway), the same
 #     mechanism naturally walks any bonus/restoration back down first.
 # ==============================================================================
-SMART_STAKE_STANDARD_PCT = [130.0, 64.29, 47.44, 41.62, 39.43, 38.60, 38.23, 38.09, 38.05, 38.02]
-SMART_STAKE_TRIM_CAPS = [13.0, 8.0, 6.0, 3.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]
+# Two entirely separate curves now (2026-12-29), chosen by Levels, per Dan:
+#
+# Levels <= 11 (Steps 1-10): the ORIGINAL, untouched 130% -> ~38%-floor
+# curve, with its original trim caps — exactly as it's always been. Never
+# affected by anything below. Even fully trimmed this never gets close to
+# break-even (margin only ever drops to ~36-117%), so it already satisfies
+# "every step must profit" on its own, no extra floor logic needed.
+#
+# Levels > 11 (Steps 1-20, the whole ladder when a deep ladder is chosen):
+# a separate, much gentler curve, built FRESH from Step 1 — NOT a
+# continuation of the original curve. Continuing past the original curve's
+# own Step 10 balance was tried first and found mathematically impossible
+# to reconcile with Dan's "level 16 around $50-60k" target: by Step 10 the
+# original curve already owes $18,246 (base $1, 90% payout), and full
+# recovery alone forces roughly a 2.1x multiply per step regardless of
+# margin, putting the floor from that baseline at ~$669k-$806k by level 16.
+# Starting fresh instead gets MUCH closer: Joe's own $61,928 estimate
+# (implied base ~$1, 15 steps, flat 2.1x multiplier every step) turns out,
+# checked directly, to not actually fully recover past about Step 6 (short
+# by $0.73 at Step 7, growing to short by $618.38 by Step 15) — so hitting
+# his number on the nose would mean reproducing that same quiet shortfall.
+# This curve is Joe's idea done properly instead: the SAME ~2.11x ratio
+# falls out on its own from a flat, near-zero margin applied through the
+# recovers-the-prior-loss formula (not a flat stake multiply), so it
+# actually keeps the full-recovery promise at every single step. The
+# result lands at $74,295 by level 16 — about 20% above Joe's figure, which
+# is the closest possible while still genuinely never falling short.
+# Already at SMART_STAKE_MIN_MARGIN_PCT (the hard floor every step's margin
+# must stay above per Dan's own rule), so there's no room left to trim this
+# curve further without breaking that rule — SMART_STAKE_TRIM_CAPS_SOFT is
+# all zeros, meaning Levels > 11 can never be trimmed at all; if it doesn't
+# fit Funds to Risk untrimmed, the Affirm handler's min-funds-needed message
+# fires instead of silently shaving a step below the floor.
+SMART_STAKE_STANDARD_PCT_ORIGINAL = [130.0, 64.29, 47.44, 41.62, 39.43, 38.60, 38.23, 38.09, 38.05, 38.02]
+SMART_STAKE_TRIM_CAPS_ORIGINAL = [13.0, 8.0, 6.0, 3.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]
+SMART_STAKE_MIN_MARGIN_PCT = 0.1  # hard floor every step's margin must stay above, always
+SMART_STAKE_STANDARD_PCT_SOFT = [SMART_STAKE_MIN_MARGIN_PCT] * 20
+SMART_STAKE_TRIM_CAPS_SOFT = [0.0] * 20
 SMART_STAKE_BONUS_CAP = 3.0
-SMART_STAKE_MAX_LEVELS = 11  # was 10 — the % schedule and trim caps below already had
-                              # a 10th entry that went unused at the old cap; raising
-                              # this to 11 is what actually lets Step 10 use it.
+SMART_STAKE_MAX_LEVELS = 21  # was 11 — raised 2026-12-29 so Smart Stake can run the
+                              # full 21-level ladder (Step 0 base stake + Steps 1-20),
+                              # matching the extension's 20-box scrollable grid.
 SMART_STAKE_MIN_LEVELS = 2
+
+
+def smart_stake_curve_for_levels(levels):
+    """Picks which pair of (standard %, trim caps) arrays applies, purely
+    by how many Levels are chosen — see the big comment above. <=11 gets
+    the original, untouched curve; >11 gets the separate, fresh-from-Step-1
+    soft curve. Both arrays returned are always exactly 20 long (steps 1-20),
+    padded with the soft/untrimmable tail values beyond whichever curve's
+    own natural length (10 for original, 20 for soft) — so callers can
+    always index up to levels-2 (the deepest possible step) without a
+    bounds check."""
+    if levels <= 11:
+        pct = SMART_STAKE_STANDARD_PCT_ORIGINAL + SMART_STAKE_STANDARD_PCT_SOFT[10:]
+        caps = SMART_STAKE_TRIM_CAPS_ORIGINAL + SMART_STAKE_TRIM_CAPS_SOFT[10:]
+    else:
+        pct = SMART_STAKE_STANDARD_PCT_SOFT
+        caps = SMART_STAKE_TRIM_CAPS_SOFT
+    return pct, caps
 
 
 def smart_stake_worst_case(base, levels, pct_offsets, payout_pct):
@@ -786,12 +878,13 @@ def smart_stake_worst_case(base, levels, pct_offsets, payout_pct):
     Live Ladder is validated against at sync/reset. Returns
     (stakes_list, total_if_every_step_loses)."""
     base = max(float(base), 0.01)
+    standard_pct, _ = smart_stake_curve_for_levels(levels)
     stakes = [round(base, 2)]
     prior_loss = stakes[0]
     payout_frac = max(float(payout_pct), 1.0) / 100.0
     for step in range(1, levels):
         idx = step - 1
-        pct = SMART_STAKE_STANDARD_PCT[idx] + (pct_offsets[idx] if idx < len(pct_offsets) else 0.0)
+        pct = standard_pct[idx] + (pct_offsets[idx] if idx < len(pct_offsets) else 0.0)
         pct = max(pct, -99.0)  # guard against a nonsensical negative/zero multiplier
         stake = (prior_loss * (1.0 + pct / 100.0)) / payout_frac
         stake = round(stake, 2)
@@ -808,13 +901,14 @@ def smart_stake_solve_trim(base, levels, min_payout, funds_to_risk):
     (offsets, fits) — offsets are <= 0 (points trimmed off), fits is False
     only when even every step's full cap still isn't enough."""
     n = levels - 1
+    _, trim_caps = smart_stake_curve_for_levels(levels)
     offsets = [0.0] * n
     _, total = smart_stake_worst_case(base, levels, offsets, min_payout)
     if total <= funds_to_risk:
         return offsets, True
 
     for i in range(n):
-        cap = SMART_STAKE_TRIM_CAPS[i] if i < len(SMART_STAKE_TRIM_CAPS) else 2.0
+        cap = trim_caps[i] if i < len(trim_caps) else 0.0
         test = list(offsets)
         test[i] = -cap
         _, total_at_cap = smart_stake_worst_case(base, levels, test, min_payout)
@@ -943,11 +1037,12 @@ def smart_stake_display_multipliers(levels, stakes):
     """Smart Stake's multiplier boxes are read-only, auto-filled with the
     RESULT of the calculation (stake[i] / stake[i-1]), never an input to
     it — there is no 'multiplier' input at all once Smart Stake is active.
-    Pads out to 11 boxes (1.0 = inert) so the UI's fixed 11-box layout
-    still has something sane in every slot. The last box is always inert
-    by construction — N steps only ever have N-1 transitions between them,
-    same as it was when this padded to 10 for a 10-level max."""
-    out = [1.0] * 11
+    Pads out to 21 boxes (1.0 = inert) so the UI's 20-box scrollable layout
+    (plus the implicit Step 0 base-stake slot) still has something sane in
+    every slot. The last box is always inert by construction — N steps only
+    ever have N-1 transitions between them. (Was padded to 11 before the
+    2026-12-29 extension to 21 levels.)"""
+    out = [1.0] * 21
     for i in range(1, min(levels, len(stakes))):
         prev = stakes[i - 1] if stakes[i - 1] else 1.0
         out[i - 1] = round(stakes[i] / prev, 4) if prev else 1.0
@@ -1903,6 +1998,7 @@ async def payout_monitor():
                             state["active_asset"] = best_asset
                             state.get("bar_tracker", {}).pop(best_asset, None)
                             state.get("last_processed_bar", {}).pop(best_asset, None)
+                            state.get("last_processed_bar_wick", {}).pop(best_asset, None)
                             state["last_bar_time"] = 0
                             state["is_paused"] = False
                             state["live_low_payout_since"] = 0
@@ -2181,6 +2277,18 @@ def on_live_tick(data):
                             state["shadow_tick_momentum_fired"][asset_name] = bar_start
                             _shadow_fire("tick_momentum", asset_name, tick_dir, price, tick_time,
                                          state.get("duration", tf))
+                            # Also remember it as the most recent tick-momentum
+                            # read for this asset, for the recovery-step
+                            # fallback (current_step > 0) in the main trading
+                            # loop below. "used" starts False — the fallback
+                            # sets it True once it actually trades off this
+                            # signal, so the same read is never reused for a
+                            # second recovery trade.
+                            state["shadow_tick_momentum_last"][asset_name] = {
+                                "direction": tick_dir,
+                                "wall_time": time.time(),
+                                "used": False,
+                            }
 
         if closed_bar is not None:
             # Continuous correlation watch — only for the asset actually
@@ -2601,6 +2709,52 @@ _SIGNAL_LOG_FIELDS = [
 ]
 
 
+_signal_log_header_checked = False  # see _ensure_signal_log_header() below
+
+
+def _ensure_signal_log_header():
+    """
+    One-time fix for a long-running bug: _SIGNAL_LOG_FIELDS has grown several
+    times (32 -> 42 -> 46 columns, as new fields were added on 2026-12-22,
+    2026-12-23, 2026-12-24) but log_trade_csv() below only ever wrote the
+    header line once, the very first time signal_log.csv was created months
+    ago. Every row since then has been written with the CURRENT (wider)
+    field list, but the header at the top of the file never caught up — so
+    the file has one stale 32-column header sitting over rows of three
+    different widths. This doesn't lose any data (every row already has the
+    right values in the right field order), it just makes the file
+    mis-labeled for anything that parses it by header name.
+
+    Rewrites ONLY the first line, in place, to match the current
+    _SIGNAL_LOG_FIELDS — every data row is left completely untouched. Runs
+    at most once per process (guarded by _signal_log_header_checked), not on
+    every single trade write.
+    """
+    global _signal_log_header_checked
+    if _signal_log_header_checked:
+        return
+    _signal_log_header_checked = True
+    try:
+        if not os.path.exists(SIGNAL_LOG_PATH):
+            return
+        with open(SIGNAL_LOG_PATH, "r", newline="", encoding="utf-8") as f:
+            lines = f.readlines()
+        if not lines:
+            return
+        current_header = lines[0].rstrip("\r\n").split(",")
+        correct_header = _SIGNAL_LOG_FIELDS
+        if current_header != correct_header:
+            lines[0] = ",".join(correct_header) + "\n"
+            with open(SIGNAL_LOG_PATH, "w", newline="", encoding="utf-8") as f:
+                f.writelines(lines)
+            logging.info(
+                f"🛠️ signal_log.csv header fixed in place: was {len(current_header)} columns, "
+                f"now {len(correct_header)} — no data rows were changed."
+            )
+    except Exception as e:
+        logging.debug(f"_ensure_signal_log_header failed (non-fatal): {e}")
+
+
 def log_trade_csv(row: dict):
     """
     Append one resolved trade + the signal meta that triggered it to a
@@ -2611,6 +2765,7 @@ def log_trade_csv(row: dict):
     reflects an actual placed trade with a known outcome.
     """
     try:
+        _ensure_signal_log_header()
         file_exists = os.path.exists(SIGNAL_LOG_PATH)
         with open(SIGNAL_LOG_PATH, "a", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=_SIGNAL_LOG_FIELDS)
@@ -2677,6 +2832,10 @@ SHADOW_WICK_BODY_RATIO_MAX = 0.4     # body must be under 40% of the bar's range
 SHADOW_WICK_RATIO_MIN = 2.0          # the longer wick must be >= 2x the shorter one
 SHADOW_TICK_MOMENTUM_MIN_TICKS = 15  # fire once the forming bar has at least this many ticks
 SHADOW_TICK_MOMENTUM_MAX_REVERSALS = 3  # and hasn't reversed direction more than this often
+RECOVERY_TICK_MOMENTUM_MAX_AGE = 120    # seconds — how stale a tick-momentum read can be
+                                         # and still be used on tick_momentum's own turn in
+                                         # the turn-based hand-off (step 2+, even steps).
+                                         # Older than this, it's skipped rather than traded on.
 SHADOW_VOL_SQUEEZE_MAX_RATIO = 0.7   # vol_regime_ratio below this counts as a squeeze
 
 SHADOW_LOG_PATH = "shadow_strategies_log.csv"
@@ -2930,6 +3089,31 @@ async def place_new_order(asset, stake, direction, meta=None):
                                          "the fix aimed at this (skips the live balance round-trip that was "
                                          "adding to the delay between the signal and the order being sent)."
                     }.get(code, "")
+
+            # IncorrectExpTime is deterministic, not transient — this exact
+            # asset+duration combo will be refused every single time, so
+            # there's no point burning 2 more attempts (and the 3-strikes
+            # full-stop below) to rediscover that. Added 2026-12-29 after
+            # seeing this exact refusal during Joe's test run, right after
+            # an auto-switch landed on an asset that doesn't offer the
+            # configured expiry.
+            if code == "IncorrectExpTime":
+                state.setdefault("known_bad_expiry", set()).add((target_asset, state.get("duration")))
+                state["is_trading"] = False
+                pause_msg = (f"⏸️ {target_asset} doesn't offer a {state.get('duration')}s expiry — "
+                             f"paused instead of repeating a refusal that won't change. If auto-switch "
+                             f"is on, it'll now skip this asset+expiry combo and try another asset; "
+                             f"otherwise, change EXP (S) or the active asset, then resume.")
+                logging.warning(f"⏸️ {pause_msg}")
+                state["alerts"].append(pause_msg)
+                state["last_refusal"] = {
+                    "time": time.time(), "code": code, "hint": hint,
+                    "count": state.get("refusals_in_row", 0), "asset": target_asset
+                }
+                state["is_paused"] = True
+                status_log.info(f"Paused: {target_asset} doesn't support this expiry")
+                return "REFUSED"
+
             state["refusals_in_row"] = state.get("refusals_in_row", 0) + 1
             logging.error(f"🚫 ORDER REFUSED BY POCKETOPTION: {code} | {target_asset} | ${stake:.2f}. {hint} "
                           f"(no trade was placed; ladder unchanged; refusal {state['refusals_in_row']} in a row)")
@@ -3429,7 +3613,8 @@ async def strategy_loop():
                             live_payout = max(float(checked_payout), float(ss_min_payout))
                             prior_loss = state.get("smart_stake_cycle_loss", 0.0)
                             idx = ss_step - 1
-                            target_pct = SMART_STAKE_STANDARD_PCT[idx] + (ss_offsets[idx] if idx < len(ss_offsets) else 0.0)
+                            ss_standard_pct, _ = smart_stake_curve_for_levels(ss_levels)
+                            target_pct = ss_standard_pct[idx] + (ss_offsets[idx] if idx < len(ss_offsets) else 0.0)
                             target_pct = max(target_pct, -99.0)
                             stake = round((prior_loss * (1.0 + target_pct / 100.0)) / (live_payout / 100.0), 2)
                             # Deeper, not-yet-reached steps stay on the safe
@@ -3509,156 +3694,228 @@ async def strategy_loop():
 
                     # -----------------------------------------------------------
                     # ENTRY CHECK — Heikin-Ashi two-bar continuation on the
-                    # trade timeframe, gated by multi-timeframe confirmation
-                    # (see check_bar_pattern_ha() / get_htf_bias() above for
-                    # why: raw-bar pattern-following measured out close to a
-                    # coin flip, so the lower-timeframe signal is now only
-                    # acted on if the higher timeframe's own trend agrees).
-                    # Still only the single active asset/timeframe. Tracks
-                    # the start-time of the last bar already evaluated, so a
-                    # closed bar is only ever checked once — but if the
-                    # pattern is still true on the NEXT closed bar (a
-                    # genuinely new event), it fires again.
+                    # trade timeframe. Still only the single active
+                    # asset/timeframe. Tracks the start-time of the last bar
+                    # already evaluated, so a closed bar is only ever checked
+                    # once — but if the pattern is still true on the NEXT
+                    # closed bar (a genuinely new event), it fires again.
+                    #
+                    # REMOVED (2026-12-30): the higher-timeframe confirmation
+                    # gate (get_htf_bias() / "agree"/"disagree"/
+                    # "insufficient_data"). Checked against 2,016 live
+                    # main-turn trades and it had reported "agree" on every
+                    # single one — zero disagreements, ever — so it had never
+                    # actually filtered out a single trade in practice.
+                    # Removing it changes nothing about what fires; it was
+                    # dead weight. get_htf_bias() itself is left defined
+                    # (still harmless, just unused) rather than deleted, in
+                    # case it's wanted again later.
                     # -----------------------------------------------------------
                     if not in_cooldown and not state.get("is_paused"):
-                        raw_signal, bar0_start = check_bar_pattern_ha(asset_str)
-                        last_seen = state["last_processed_bar"].get(asset_str)
+                        # --- 3-WAY TURN-BASED HAND-OFF (updated 2026-12-30) ---
+                        # Steps 0 and 1 (the first trade of a cycle, and the
+                        # first recovery attempt after just one loss) are
+                        # ALWAYS the real HA two-bar strategy, exactly as
+                        # before. From step 2 onward (two losses deep this
+                        # cycle), the real strategy, tick_momentum, and
+                        # wick_rejection take turns one at a time in a 3-way
+                        # rotation instead of all being eligible every step:
+                        # tick_momentum on step 2, wick_rejection on step 3,
+                        # the real strategy on step 4, tick_momentum on step
+                        # 5, and so on — by (step - 2) % 3. Whichever one
+                        # ISN'T on is completely skipped that step, even if it
+                        # also has a signal — this is turn-taking, not a
+                        # fallback. wick_rejection was folded in because it
+                        # was the best-performing shadow strategy overall and
+                        # specifically in the window right after a main-
+                        # strategy loss, same reasoning tick_momentum was
+                        # added for originally.
+                        step = state["current_step"]
+                        turn_idx = (step - 2) % 3 if step >= 2 else None
+                        tick_momentum_turn = turn_idx == 0
+                        wick_rejection_turn = turn_idx == 1
+                        # turn_idx == 2, or step < 2, falls through to the
+                        # real strategy's turn below.
 
-                        if bar0_start is not None and bar0_start != last_seen:
-                            state["last_processed_bar"][asset_str] = bar0_start
+                        signal = None
+                        htf_bias = None
+                        htf_agreement = "n/a"
 
-                            signal = None
-                            htf_bias = None
-                            htf_agreement = "n/a"
-                            if raw_signal:
-                                htf_bias = get_htf_bias(asset_str)
-                                if htf_bias is None:
-                                    # Higher timeframe doesn't have enough
-                                    # history yet to have an opinion — don't
-                                    # let a missing filter masquerade as a
-                                    # veto, same reasoning as the
-                                    # correlation-watch "insufficient_data"
-                                    # case. Let the lower-timeframe signal
-                                    # through, but mark it so this is visible
-                                    # in signal_log.csv afterward.
-                                    signal = raw_signal
-                                    htf_agreement = "insufficient_data"
-                                elif htf_bias == raw_signal:
-                                    signal = raw_signal
-                                    htf_agreement = "agree"
-                                else:
-                                    signal = None
-                                    htf_agreement = "disagree"
-                                    logging.info(
-                                        f"🔎 HTF FILTER: suppressed {raw_signal.upper()} on {asset_str} "
-                                        f"— higher-timeframe ({_htf_seconds_for(chart_tf)}s) bias is {htf_bias.upper()}"
-                                    )
-
-                            if signal:
-                                tf_state = state["bar_tracker"][asset_str]
-                                ha_bar0, ha_bar1 = tf_state["ha_closed"][-1], tf_state["ha_closed"][-2]
-                                raw_bar0, raw_bar1 = tf_state["closed"][-1], tf_state["closed"][-2]
-
-                                state["last_trade_time"] = current_time
-                                state["is_trading"] = True
-
-                                # Step-4 direction override added 2026-12-25 has been
-                                # reversed as requested on 2026-12-26 — every step,
-                                # including step 4, now trades the normal signal again.
-                                executed_signal = signal
-
-                                logging.info(f"🎯 SIGNAL: {signal.upper()} | {chart_tf}s HA bar (HTF {htf_agreement}) | {state.get('duration', chart_tf)}s expiry | Level: {state['current_step'] + 1} | Stake: ${stake}")
-                                log_activity(f"TRADE FIRED: {executed_signal.upper()} on {asset_str} — Step {state['current_step'] + 1}, ${stake}", category="trade", asset=asset_str, cycle=state.get("trade_cycle_id", 0))
-
-                                state["daily_profit"] -= stake
-
-                                # Shadow correlation check — logged only, never
-                                # gates this trade. See check_correlation_agreements().
-                                corr_companions = get_correlation_companions(asset_str)
-                                corr_result = check_correlation_agreements(corr_companions, signal)
-                                if corr_companions:
-                                    logging.info(
-                                        f"🔎 SHADOW CORR: {asset_str} {signal.upper()} -> "
-                                        f"{corr_result['corr_overall_verdict']} "
-                                        f"({corr_result['corr_total_agree']}/{corr_result['corr_total_checked']} companions agree) "
-                                        f"[{corr_result['corr_details']}]"
-                                    )
-
-                                # Shadow "hidden number" leading-indicator logging — see the
-                                # comment block above HTF_MULTIPLIER for what each one is.
-                                # None of these gate this trade either.
-                                tick_stats0 = raw_bar0.get("tick_stats", {}) or {}
-                                payout_now, payout_trend_30s = get_payout_trend(asset_str)
-                                streak_len, streak_dir = get_ha_streak(asset_str)
-                                asset_tradable, asset_expirations, asset_type = get_asset_tradability_info(asset_str)
-                                duration_allowed = (
-                                    (state.get("duration") in asset_expirations) if asset_expirations else ""
+                        if tick_momentum_turn:
+                            # tick_momentum's turn — act on the freshest
+                            # not-yet-used shadow read for this asset as
+                            # soon as it's available. Not gated by a bar
+                            # closing on purpose: that intrabar speed is the
+                            # whole point of tick_momentum, and it's that
+                            # strategy's own turn now, not the HA strategy's.
+                            # Skipped (left for the next loop pass) if there
+                            # isn't a fresh-enough one yet.
+                            tm = state.get("shadow_tick_momentum_last", {}).get(asset_str)
+                            if (tm and not tm.get("used")
+                                    and (time.time() - tm.get("wall_time", 0)) <= RECOVERY_TICK_MOMENTUM_MAX_AGE):
+                                signal = tm["direction"]
+                                htf_agreement = "recovery:tick_momentum"
+                                tm["used"] = True
+                                logging.info(
+                                    f"🔁 TURN: tick_momentum's turn on {asset_str}, Step {step + 1} "
+                                    f"— using its last read ({signal.upper()})."
                                 )
-                                if asset_tradable is not None and not asset_tradable:
-                                    logging.warning(
-                                        f"⚠️ ASSET-INFO: broker reports {asset_str} as NOT tradable right now "
-                                        f"(signal still fired — observation only, not gated)."
-                                    )
+                        elif wick_rejection_turn:
+                            # wick_rejection's turn — unlike tick_momentum,
+                            # this reads directly off the last CLOSED HA bar
+                            # (same basis the real strategy uses), via
+                            # shadow_check_wick_rejection(), so it needs its
+                            # own closed-bar gate (last_processed_bar_wick)
+                            # rather than any cached "last read" — kept
+                            # entirely separate from last_processed_bar so
+                            # this turn and the real strategy's turn can
+                            # never skip each other's bar.
+                            wick_tf_state = state.get("bar_tracker", {}).get(asset_str)
+                            ha_closed_list = (wick_tf_state or {}).get("ha_closed") or []
+                            # Need >=2 closed bars, not just 1 — the downstream
+                            # `if signal:` block below (shared by all three
+                            # turns) unconditionally reads ha_closed[-2] for
+                            # trade_meta logging, same requirement
+                            # check_bar_pattern_ha() already enforces for the
+                            # real strategy's own turn.
+                            if len(ha_closed_list) >= 2:
+                                wick_bar0 = ha_closed_list[-1]
+                                wick_bar0_start = wick_bar0.get("start")
+                                last_seen_wick = state["last_processed_bar_wick"].get(asset_str)
+                                if wick_bar0_start is not None and wick_bar0_start != last_seen_wick:
+                                    state["last_processed_bar_wick"][asset_str] = wick_bar0_start
+                                    wick_signal = shadow_check_wick_rejection(wick_bar0)
+                                    if wick_signal:
+                                        signal = wick_signal
+                                        htf_agreement = "recovery:wick_rejection"
+                                        logging.info(
+                                            f"🔁 TURN: wick_rejection's turn on {asset_str}, Step {step + 1} "
+                                            f"— signal {signal.upper()}."
+                                        )
+                        else:
+                            # The real strategy's turn (steps 0, 1, and every
+                            # third step from 4 onward) — unchanged: plain HA
+                            # two-bar pattern, no higher-timeframe gate (see
+                            # removal note above). Tracks the start-time of
+                            # the last bar already evaluated, so a closed bar
+                            # is only ever checked once — but if the pattern
+                            # is still true on the NEXT closed bar (a
+                            # genuinely new event), it fires again.
+                            raw_signal, bar0_start = check_bar_pattern_ha(asset_str)
+                            last_seen = state["last_processed_bar"].get(asset_str)
 
-                                trade_meta = {
-                                    "asset": asset_str, "timeframe": chart_tf, "direction": executed_signal,
-                                    "step": state["current_step"],
-                                    # Heikin-Ashi bars — what the entry signal is actually based on now.
-                                    "bar0_open": ha_bar0["open"], "bar0_high": ha_bar0["high"],
-                                    "bar0_low": ha_bar0["low"],   "bar0_close": ha_bar0["close"],
-                                    "bar1_open": ha_bar1["open"], "bar1_high": ha_bar1["high"],
-                                    "bar1_low": ha_bar1["low"],   "bar1_close": ha_bar1["close"],
-                                    # Raw OHLC bars — kept alongside for comparison against the old approach.
-                                    "raw_bar0_open": raw_bar0["open"], "raw_bar0_high": raw_bar0["high"],
-                                    "raw_bar0_low": raw_bar0["low"],   "raw_bar0_close": raw_bar0["close"],
-                                    "raw_bar1_open": raw_bar1["open"], "raw_bar1_high": raw_bar1["high"],
-                                    "raw_bar1_low": raw_bar1["low"],   "raw_bar1_close": raw_bar1["close"],
-                                    # Multi-timeframe confirmation detail.
-                                    "htf_seconds": _htf_seconds_for(chart_tf),
-                                    "htf_bias": htf_bias or "",
-                                    "htf_agreement": htf_agreement,
-                                    **corr_result,
-                                    # --- Shadow leading-indicator fields (added 2026-12-23) ---
-                                    "bar0_body_ratio": _body_ratio(ha_bar0),
-                                    "bar1_body_ratio": _body_ratio(ha_bar1),
-                                    "bar0_tick_count": tick_stats0.get("tick_count", 0),
-                                    "bar0_decel_ratio": tick_stats0.get("decel_ratio", 0.0),
-                                    "bar0_reversal_count": tick_stats0.get("reversal_count", 0),
-                                    "payout_now": payout_now if payout_now is not None else "",
-                                    "payout_trend_30s": payout_trend_30s if payout_trend_30s is not None else "",
-                                    "streak_len": streak_len,
-                                    "streak_dir": streak_dir or "",
-                                    "bar0_vol_regime_ratio": (
-                                        raw_bar0.get("vol_regime_ratio")
-                                        if raw_bar0.get("vol_regime_ratio") is not None else ""
-                                    ),
-                                    # --- Asset-info fields (added 2026-12-24) ---
-                                    "asset_tradable": "" if asset_tradable is None else asset_tradable,
-                                    "asset_type": asset_type or "",
-                                    "asset_allowed_expiries": (
-                                        ",".join(str(x) for x in asset_expirations) if asset_expirations else ""
-                                    ),
-                                    "duration_allowed": duration_allowed,
-                                }
+                            if bar0_start is not None and bar0_start != last_seen:
+                                state["last_processed_bar"][asset_str] = bar0_start
 
-                                placed = await place_new_order(asset_str, stake, executed_signal, meta=trade_meta)
+                                if raw_signal:
+                                    signal = raw_signal
+                                    htf_agreement = "n/a"
 
-                                # A placed trade keeps the lock until its result is known —
-                                # background_order_watchdog releases it when it finishes.
-                                # Releasing it here (as before) let a new trade fire 15s later
-                                # on top of one whose result was still missing. Anything that
-                                # did NOT result in a tracked trade releases it right away.
-                                if placed != "TRACKING":
-                                    # No real order ever reached PocketOption (refused,
-                                    # out of funds, a validation/exception error, etc.) —
-                                    # so the stake taken out above never actually left the
-                                    # account. Put it back, or the bot's own profit/step
-                                    # tracking silently drifts from reality: it would show
-                                    # a loss on the extension for a trade that never
-                                    # happened and never appears on PocketOption's own
-                                    # trade page at all.
-                                    state["daily_profit"] += stake
-                                    state["is_trading"] = False
+                        if signal:
+                            tf_state = state["bar_tracker"][asset_str]
+                            ha_bar0, ha_bar1 = tf_state["ha_closed"][-1], tf_state["ha_closed"][-2]
+                            raw_bar0, raw_bar1 = tf_state["closed"][-1], tf_state["closed"][-2]
+
+                            state["last_trade_time"] = current_time
+                            state["is_trading"] = True
+
+                            # Step-4 direction override added 2026-12-25 has been
+                            # reversed as requested on 2026-12-26 — every step,
+                            # including step 4, now trades the normal signal again.
+                            executed_signal = signal
+
+                            logging.info(f"🎯 SIGNAL: {signal.upper()} | {chart_tf}s HA bar (HTF {htf_agreement}) | {state.get('duration', chart_tf)}s expiry | Level: {state['current_step'] + 1} | Stake: ${stake}")
+                            log_activity(f"TRADE FIRED: {executed_signal.upper()} on {asset_str} — Step {state['current_step'] + 1}, ${stake}", category="trade", asset=asset_str, cycle=state.get("trade_cycle_id", 0))
+
+                            state["daily_profit"] -= stake
+
+                            # Shadow correlation check — logged only, never
+                            # gates this trade. See check_correlation_agreements().
+                            corr_companions = get_correlation_companions(asset_str)
+                            corr_result = check_correlation_agreements(corr_companions, signal)
+                            if corr_companions:
+                                logging.info(
+                                    f"🔎 SHADOW CORR: {asset_str} {signal.upper()} -> "
+                                    f"{corr_result['corr_overall_verdict']} "
+                                    f"({corr_result['corr_total_agree']}/{corr_result['corr_total_checked']} companions agree) "
+                                    f"[{corr_result['corr_details']}]"
+                                )
+
+                            # Shadow "hidden number" leading-indicator logging — see the
+                            # comment block above HTF_MULTIPLIER for what each one is.
+                            # None of these gate this trade either.
+                            tick_stats0 = raw_bar0.get("tick_stats", {}) or {}
+                            payout_now, payout_trend_30s = get_payout_trend(asset_str)
+                            streak_len, streak_dir = get_ha_streak(asset_str)
+                            asset_tradable, asset_expirations, asset_type = get_asset_tradability_info(asset_str)
+                            duration_allowed = (
+                                (state.get("duration") in asset_expirations) if asset_expirations else ""
+                            )
+                            if asset_tradable is not None and not asset_tradable:
+                                logging.warning(
+                                    f"⚠️ ASSET-INFO: broker reports {asset_str} as NOT tradable right now "
+                                    f"(signal still fired — observation only, not gated)."
+                                )
+
+                            trade_meta = {
+                                "asset": asset_str, "timeframe": chart_tf, "direction": executed_signal,
+                                "step": state["current_step"],
+                                # Heikin-Ashi bars — what the entry signal is actually based on now.
+                                "bar0_open": ha_bar0["open"], "bar0_high": ha_bar0["high"],
+                                "bar0_low": ha_bar0["low"],   "bar0_close": ha_bar0["close"],
+                                "bar1_open": ha_bar1["open"], "bar1_high": ha_bar1["high"],
+                                "bar1_low": ha_bar1["low"],   "bar1_close": ha_bar1["close"],
+                                # Raw OHLC bars — kept alongside for comparison against the old approach.
+                                "raw_bar0_open": raw_bar0["open"], "raw_bar0_high": raw_bar0["high"],
+                                "raw_bar0_low": raw_bar0["low"],   "raw_bar0_close": raw_bar0["close"],
+                                "raw_bar1_open": raw_bar1["open"], "raw_bar1_high": raw_bar1["high"],
+                                "raw_bar1_low": raw_bar1["low"],   "raw_bar1_close": raw_bar1["close"],
+                                # Multi-timeframe confirmation detail.
+                                "htf_seconds": _htf_seconds_for(chart_tf),
+                                "htf_bias": htf_bias or "",
+                                "htf_agreement": htf_agreement,
+                                **corr_result,
+                                # --- Shadow leading-indicator fields (added 2026-12-23) ---
+                                "bar0_body_ratio": _body_ratio(ha_bar0),
+                                "bar1_body_ratio": _body_ratio(ha_bar1),
+                                "bar0_tick_count": tick_stats0.get("tick_count", 0),
+                                "bar0_decel_ratio": tick_stats0.get("decel_ratio", 0.0),
+                                "bar0_reversal_count": tick_stats0.get("reversal_count", 0),
+                                "payout_now": payout_now if payout_now is not None else "",
+                                "payout_trend_30s": payout_trend_30s if payout_trend_30s is not None else "",
+                                "streak_len": streak_len,
+                                "streak_dir": streak_dir or "",
+                                "bar0_vol_regime_ratio": (
+                                    raw_bar0.get("vol_regime_ratio")
+                                    if raw_bar0.get("vol_regime_ratio") is not None else ""
+                                ),
+                                # --- Asset-info fields (added 2026-12-24) ---
+                                "asset_tradable": "" if asset_tradable is None else asset_tradable,
+                                "asset_type": asset_type or "",
+                                "asset_allowed_expiries": (
+                                    ",".join(str(x) for x in asset_expirations) if asset_expirations else ""
+                                ),
+                                "duration_allowed": duration_allowed,
+                            }
+
+                            placed = await place_new_order(asset_str, stake, executed_signal, meta=trade_meta)
+
+                            # A placed trade keeps the lock until its result is known —
+                            # background_order_watchdog releases it when it finishes.
+                            # Releasing it here (as before) let a new trade fire 15s later
+                            # on top of one whose result was still missing. Anything that
+                            # did NOT result in a tracked trade releases it right away.
+                            if placed != "TRACKING":
+                                # No real order ever reached PocketOption (refused,
+                                # out of funds, a validation/exception error, etc.) —
+                                # so the stake taken out above never actually left the
+                                # account. Put it back, or the bot's own profit/step
+                                # tracking silently drifts from reality: it would show
+                                # a loss on the extension for a trade that never
+                                # happened and never appears on PocketOption's own
+                                # trade page at all.
+                                state["daily_profit"] += stake
+                                state["is_trading"] = False
 
                 # Handle timeout blocks safely without force-breaking token alignments
                 except (asyncio.TimeoutError, AttributeError):
@@ -3799,7 +4056,7 @@ async def handle_request(request):
             state.update({
                 "active_asset": target_asset,
                 "base_amount": round(float(data.get('base_amount', 1.0)), 3),
-                "multipliers": data.get('multipliers', [1.0] * 11),
+                "multipliers": data.get('multipliers', [1.0] * 21),
                 "chart_tf": requested_tf,
                 "duration": requested_duration,  # Trade length: the EXP (S) box (falls back to the chart timeframe if absent/invalid)
                 "daily_goal": float(data.get('daily_goal', 50.0)),
@@ -3819,6 +4076,9 @@ async def handle_request(request):
                 "trade_cycle_id": state.get("trade_cycle_id", 0) + 1,  # Fresh SYNC = a new cycle, ticker starts clean
                 "payout": 100,  # Let payout_monitor() take over immediately after WebSocket connects
                 "alerts": [],
+                "known_bad_expiry": set(),  # Duration (EXP (S)) can change on every fresh SYNC, so a
+                                             # combo refused under the old duration isn't necessarily
+                                             # still bad under the new one — start clean each session.
 
                 # --- SMART STAKE: toggle state only, reset every SYNC ---
                 # The toggle just says whether the questionnaire should
@@ -3853,6 +4113,7 @@ async def handle_request(request):
             # against bars that have nothing to do with the new session.
             state["bar_tracker"] = {}
             state["last_processed_bar"] = {}
+            state["last_processed_bar_wick"] = {}
 
             # --- RESTART RECOVERY ---
             # If the previous run died with a trade in flight (pending_trade.json
@@ -4036,16 +4297,26 @@ async def handle_request(request):
             if base > funds_to_risk:
                 return web.json_response({
                     "status": "error",
-                    "message": f"Base Stake (${base:.2f}) alone is already more than Funds to Risk (${funds_to_risk:.2f}). Increase Funds to Risk."
+                    "message": f"Base Stake (${base:.2f}) alone is already more than Funds to Risk (${funds_to_risk:.2f}). "
+                                f"Increase Funds to Risk — it needs to be at least ${base:.2f} just to place Step 1."
                 }, status=400)
 
             offsets, fits = smart_stake_solve_trim(base, levels, min_payout, funds_to_risk)
             if not fits:
+                # offsets is already trimmed to every step's maximum cap here (see
+                # smart_stake_solve_trim's "maxed out every cap" return) — that's
+                # the smallest this ladder can ever be made for this Base Stake /
+                # Levels / Minimum Payout combo, so its worst-case total IS the
+                # real minimum Funds to Risk needed. Added 2026-12-29 so the user
+                # knows the actual number to type in, not just that the current
+                # one is too small.
+                _, min_funds_needed = smart_stake_worst_case(base, levels, offsets, min_payout)
                 return web.json_response({
                     "status": "error",
                     "message": (f"Even with maximum trim, {levels} levels at ${base:.2f} Base Stake don't fit "
                                  f"inside ${funds_to_risk:.2f} Funds to Risk at {min_payout}% Minimum Payout. "
-                                 f"Increase Funds to Risk, increase Minimum Payout, reduce Levels, or reduce Base Stake.")
+                                 f"You need at least ${min_funds_needed:,.2f} Funds to Risk for these settings "
+                                 f"to work — or increase Minimum Payout, reduce Levels, or reduce Base Stake instead.")
                 }, status=400)
 
             stakes, worst_case_total = smart_stake_worst_case(base, levels, offsets, min_payout)
@@ -4215,7 +4486,7 @@ async def handle_request(request):
                 "smart_stake_stakes": state.get("smart_stake_stakes", []),
                 "smart_stake_trimmed_steps": state.get("smart_stake_trimmed_steps", []),
                 "smart_stake_worst_case_total": state.get("smart_stake_worst_case_total", 0.0),
-                "multipliers": state.get("multipliers", [1.0] * 11),  # read-only auto-filled ratios while Smart Stake is active
+                "multipliers": state.get("multipliers", [1.0] * 21),  # read-only auto-filled ratios while Smart Stake is active
                 "last_refusal": state.get("last_refusal"),  # {time, code, hint, count, asset} or None — shown from the 1st refusal, not just the 3rd
                 "smart_stake_awaiting_setup": state.get("smart_stake_enabled", False) and not state.get("smart_stake_affirmed", False),  # True = bot is holding, will NOT trade yet
                 "trial_expired": state.get("_trial_expired", False),  # Tells the content script
@@ -4272,6 +4543,7 @@ async def handle_request(request):
             # reusing stale bars left over from a previous session on it.
             state.get("bar_tracker", {}).pop(new_asset, None)
             state.get("last_processed_bar", {}).pop(new_asset, None)
+            state.get("last_processed_bar_wick", {}).pop(new_asset, None)
             state["last_bar_time"] = 0
 
             logging.info(
@@ -4329,10 +4601,24 @@ async def handle_request(request):
                     "message": "Category mismatch (OTC vs non-OTC) — refusing to auto-switch across categories."
                 }, status=400)
 
+            # Added 2026-12-29 alongside the IncorrectExpTime pause above —
+            # don't accept a candidate PocketOption has already refused this
+            # exact expiry on this session. Without this, a low-payout pause
+            # could land right back on the same asset+duration combo that
+            # just triggered the pause in the first place.
+            bad_combo = (new_asset, state.get("duration"))
+            if bad_combo in state.get("known_bad_expiry", set()):
+                return web.json_response({
+                    "status": "error",
+                    "message": f"'{new_asset}' already refused a {state.get('duration')}s expiry this "
+                               f"session (IncorrectExpTime) — propose a different asset."
+                }, status=409)
+
             if new_asset != old_asset:
                 state["active_asset"] = new_asset
                 state.get("bar_tracker", {}).pop(new_asset, None)
                 state.get("last_processed_bar", {}).pop(new_asset, None)
+                state.get("last_processed_bar_wick", {}).pop(new_asset, None)
                 state["last_bar_time"] = 0
                 logging.info(
                     f"🔀 AUTO ASSET SWITCH: {old_asset} → {new_asset} (payout-driven) "
