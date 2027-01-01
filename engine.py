@@ -251,6 +251,40 @@ state = {
                                    # have their own independent "already acted
                                    # on this bar" memory and can't interfere
                                    # with each other across turn hand-offs.
+    "last_processed_bar_vol": {},  # ADDED (2026-12-31) — same purpose, for
+                                   # vol_squeeze's own turn (replaced
+                                   # wick_rejection in the rotation, see
+                                   # shadow_check_vol_squeeze_filtered()).
+
+    # --- RECOVERY-TURN CONFIRMATION STATE (ADDED 2026-12-31) ---
+    # tick_momentum's turn now behaves differently depending on how many
+    # times it's already come up within the CURRENT recovery chain: the
+    # FIRST time (per chain) it still fires directly off its latest shadow
+    # read, same as always. Every time it comes back around again in that
+    # same chain, it instead has to prove itself first — it fires silently
+    # (a virtual trade, no money) and only goes live once it's strung
+    # together TM_CONFIRM_STREAK_NEEDED silent wins in a row, resetting and
+    # retrying on any silent loss, sitting out as long as it takes. All
+    # three dicts below are per-asset and get cleared whenever a chain ends
+    # (a win resets the ladder) or the active asset changes — see
+    # _reset_recovery_turn_state().
+    "tm_chain_turn_count": {},  # Per asset — how many times tick_momentum's
+                                # turn has gone live so far THIS chain. 0 =>
+                                # next time is the direct-fire turn.
+    "tm_confirm_streak": {},    # Per asset — consecutive silent wins built up
+                                # so far toward TM_CONFIRM_STREAK_NEEDED.
+    "tm_confirm_pending": {},   # Per asset — True while a silent confirmation
+                                # trade placed by this logic is still awaiting
+                                # resolution, so a second one is never fired
+                                # on top of it before the first resolves.
+    "vol_squeeze_persist_count": {},  # Per asset — consecutive closed bars
+                                # (regardless of whose turn it is) whose
+                                # vol_regime_ratio has stayed under the
+                                # squeeze threshold — see
+                                # shadow_check_vol_squeeze_filtered(). This
+                                # one is NOT chain-scoped, it tracks an
+                                # ongoing market condition, so it's only
+                                # cleared on asset switch, never on a win.
 
     # --- SHADOW STRATEGIES (added 2026-12-26) --- Three experimental entry
     # ideas (wick/rejection, intrabar tick momentum, volatility-squeeze
@@ -290,6 +324,13 @@ state = {
                                          # signal. Read (and marked "used") only on
                                          # tick_momentum's own turn, per the turn-based
                                          # hand-off described above.
+
+    # ADDED (2027-01-01) — session-pattern tick logging (see
+    # _session_pattern_update()). Per asset: a rolling deque of (tick_time,
+    # price) covering the last SESSION_PATTERN_BUFFER_SECONDS, and the last
+    # time a row was logged for that asset (for the once-per-second throttle).
+    "session_tick_buffer": {},
+    "session_pattern_last_log": {},
 
     # --- SINGLE-TAB LOCK (added 2026-12-26) --- Every PocketOption tab/
     # profile/browser on this machine talks to this SAME local engine, so
@@ -1193,6 +1234,7 @@ def apply_recovered_result(pend, res, source="page"):
         state["consecutive_losses"] = 0
         state["trade_cycle_id"] = state.get("trade_cycle_id", 0) + 1
         smart_stake_on_reset_win()
+        _reset_recovery_turn_state(asset_name or meta.get("asset") or state.get("active_asset"))
     else:  # LOSS
         state["current_step"] += 1
         state["consecutive_losses"] = state.get("consecutive_losses", 0) + 1
@@ -1999,6 +2041,10 @@ async def payout_monitor():
                             state.get("bar_tracker", {}).pop(best_asset, None)
                             state.get("last_processed_bar", {}).pop(best_asset, None)
                             state.get("last_processed_bar_wick", {}).pop(best_asset, None)
+                            state.get("last_processed_bar_vol", {}).pop(best_asset, None)
+                            state.get("vol_squeeze_persist_count", {}).pop(best_asset, None)
+                            _reset_recovery_turn_state(old_asset)
+                            _reset_recovery_turn_state(best_asset)
                             state["last_bar_time"] = 0
                             state["is_paused"] = False
                             state["live_low_payout_since"] = 0
@@ -2241,6 +2287,13 @@ def on_live_tick(data):
                 logging.warning("🔒 TRIAL EXPIRED (checked against PocketOption's own server time)")
                 status_log.info("Trial expired — bot stopped")
 
+        # SESSION-PATTERN TICK LOGGING (added 2027-01-01, per Dan) — every
+        # asset a tick arrives for, not just the one actively trading right
+        # now, since the point is to build up a picture of each asset's own
+        # session rhythm for whenever it might get traded. Pure logging, see
+        # _session_pattern_update()'s own docstring.
+        _session_pattern_update(asset_name, tick_time, price)
+
         tf = state.get("chart_tf", 5)
         htf = _htf_seconds_for(tf)
 
@@ -2326,6 +2379,18 @@ def on_live_tick(data):
                 squeeze_dir = shadow_check_vol_squeeze(closed_bar)
                 if squeeze_dir:
                     _shadow_fire("vol_squeeze", asset_name, squeeze_dir, price, tick_time, shadow_duration)
+
+                # ADDED (2026-12-31) — persistence counter updated here, ONCE
+                # per closed bar, regardless of whose turn it is right now;
+                # see _vol_squeeze_update_persistence()'s own docstring for
+                # why this is the one place that's allowed to happen. The
+                # filtered variant is then logged separately for comparison
+                # against the plain vol_squeeze above, same pattern used for
+                # tick_momentum/wick_rejection before they went live.
+                _vol_squeeze_update_persistence(asset_name, closed_bar)
+                squeeze_filtered_dir = shadow_check_vol_squeeze_filtered(asset_name, closed_bar)
+                if squeeze_filtered_dir:
+                    _shadow_fire("vol_squeeze_filtered", asset_name, squeeze_filtered_dir, price, tick_time, shadow_duration)
     except Exception as e:
         logging.debug(f"on_live_tick parse failed: {e}")
 
@@ -2838,6 +2903,26 @@ RECOVERY_TICK_MOMENTUM_MAX_AGE = 120    # seconds — how stale a tick-momentum 
                                          # Older than this, it's skipped rather than traded on.
 SHADOW_VOL_SQUEEZE_MAX_RATIO = 0.7   # vol_regime_ratio below this counts as a squeeze
 
+# ADDED (2026-12-31) — vol_squeeze "persistence + decisiveness" filter, built
+# to replace wick_rejection in the live 3-way rotation (per-trade win rate on
+# its own turn was underperforming both the real strategy and tick_momentum).
+# See shadow_check_vol_squeeze_filtered() / _vol_squeeze_update_persistence().
+SHADOW_VOL_SQUEEZE_PERSIST_BARS = 2        # consecutive squeeze-qualifying closed
+                                            # bars required before it's allowed to
+                                            # fire at all (filters out a single
+                                            # quiet tick that isn't a real
+                                            # compression)
+SHADOW_VOL_SQUEEZE_MIN_BODY_RATIO = 0.35   # the breakout bar itself must close with
+                                            # at least this much conviction (filters
+                                            # out a near-doji close that doesn't
+                                            # actually commit to a direction)
+
+TM_CONFIRM_STREAK_NEEDED = 2   # consecutive SILENT tick_momentum wins required,
+                                # from the second time its turn recurs in a chain
+                                # onward, before the next one is allowed to fire
+                                # for real. See the tick_momentum_turn branch and
+                                # _shadow_resolve_due()'s confirmation bookkeeping.
+
 SHADOW_LOG_PATH = "shadow_strategies_log.csv"
 _SHADOW_LOG_FIELDS = [
     "timestamp", "strategy", "asset", "direction", "entry_price", "exit_price",
@@ -2858,6 +2943,107 @@ def log_shadow_trade_csv(row: dict):
             writer.writerow({k: row.get(k, "") for k in _SHADOW_LOG_FIELDS})
     except Exception as e:
         logging.debug(f"log_shadow_trade_csv failed: {e}")
+
+
+# =============================================================================
+# SESSION-PATTERN TICK LOGGING (ADDED 2026-12-31/2027-01-01, per Dan) — the
+# idea he raised: since OTC assets are broker-generated, not real market
+# feeds, any usable pattern is more likely to be a SESSION-SPECIFIC rhythm
+# (how THIS asset is behaving right now) than a fixed, reusable strategy.
+# This continuously profiles every traded asset's short-term tick behavior —
+# fluctuation, direction-flip count, and high/low range over several fixed
+# time windows — independent of bar boundaries, so it isn't thrown away and
+# rebuilt every time a bar happens to close like the existing per-bar tick
+# stats are. PURE LOGGING — reads nothing that gates a trade, exactly like
+# every other shadow-logging feature. See _session_pattern_update(), called
+# from on_live_tick() for every asset a tick arrives for.
+# =============================================================================
+SESSION_PATTERN_WINDOWS = [1, 3, 5, 10, 15, 30, 60]   # seconds — covers every
+                                                        # window Dan asked for:
+                                                        # fluctuation/flips at
+                                                        # 1/3/5/10s, peak/low
+                                                        # range at 5/10/15/30/60s
+SESSION_PATTERN_BUFFER_SECONDS = 65   # how far back each asset's tick buffer
+                                       # keeps — a few seconds past the
+                                       # largest window above, so that window
+                                       # always has full coverage
+SESSION_PATTERN_LOG_INTERVAL = 1.0    # seconds between logged rows per asset —
+                                       # ticks arrive far more often than this;
+                                       # logging every single one would flood
+                                       # the file for no extra insight, since
+                                       # the windows themselves already smooth
+                                       # over that granularity
+
+SESSION_PATTERN_LOG_PATH = "session_pattern_log.csv"
+_SESSION_PATTERN_FIELDS = ["timestamp", "asset", "price"]
+for _w in SESSION_PATTERN_WINDOWS:
+    _SESSION_PATTERN_FIELDS += [f"high_{_w}s", f"low_{_w}s", f"flips_{_w}s", f"net_move_{_w}s", f"tick_count_{_w}s"]
+
+
+def log_session_pattern_csv(row: dict):
+    """One row per asset, at most once every SESSION_PATTERN_LOG_INTERVAL
+    seconds. Separate file, same reasoning as log_shadow_trade_csv — this
+    never gates a trade, it's purely for spotting a session-specific rhythm
+    later."""
+    try:
+        file_exists = os.path.exists(SESSION_PATTERN_LOG_PATH)
+        with open(SESSION_PATTERN_LOG_PATH, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=_SESSION_PATTERN_FIELDS)
+            if not file_exists:
+                writer.writeheader()
+            writer.writerow({k: row.get(k, "") for k in _SESSION_PATTERN_FIELDS})
+    except Exception as e:
+        logging.debug(f"log_session_pattern_csv failed: {e}")
+
+
+def _session_pattern_update(asset_name, tick_time, price):
+    """Appends this tick to the asset's rolling buffer, trims anything older
+    than SESSION_PATTERN_BUFFER_SECONDS, and — throttled to once every
+    SESSION_PATTERN_LOG_INTERVAL seconds per asset — computes and logs, for
+    EVERY window in SESSION_PATTERN_WINDOWS: the high, the low, the number of
+    direction flips, the net move, and how many ticks fed it. A window with
+    fewer than 2 ticks in it yet (e.g. right after start/asset switch) logs
+    blank for that window rather than a misleading zero."""
+    buf = state.setdefault("session_tick_buffer", {}).setdefault(asset_name, deque())
+    buf.append((tick_time, price))
+    cutoff = tick_time - SESSION_PATTERN_BUFFER_SECONDS
+    while buf and buf[0][0] < cutoff:
+        buf.popleft()
+
+    last_log = state.setdefault("session_pattern_last_log", {}).get(asset_name, 0)
+    if tick_time - last_log < SESSION_PATTERN_LOG_INTERVAL:
+        return
+    state["session_pattern_last_log"][asset_name] = tick_time
+
+    row = {"timestamp": tick_time, "asset": asset_name, "price": price}
+    buf_list = list(buf)
+    for w in SESSION_PATTERN_WINDOWS:
+        window_start = tick_time - w
+        window_prices = [p for (t, p) in buf_list if t >= window_start]
+        if len(window_prices) < 2:
+            row[f"high_{w}s"] = ""
+            row[f"low_{w}s"] = ""
+            row[f"flips_{w}s"] = ""
+            row[f"net_move_{w}s"] = ""
+            row[f"tick_count_{w}s"] = len(window_prices)
+            continue
+        flips = 0
+        last_dir = 0
+        for i in range(1, len(window_prices)):
+            d = window_prices[i] - window_prices[i - 1]
+            if d == 0:
+                continue
+            cur_dir = 1 if d > 0 else -1
+            if last_dir != 0 and cur_dir != last_dir:
+                flips += 1
+            last_dir = cur_dir
+        row[f"high_{w}s"] = max(window_prices)
+        row[f"low_{w}s"] = min(window_prices)
+        row[f"flips_{w}s"] = flips
+        row[f"net_move_{w}s"] = round(window_prices[-1] - window_prices[0], 6)
+        row[f"tick_count_{w}s"] = len(window_prices)
+
+    log_session_pattern_csv(row)
 
 
 def shadow_check_wick_rejection(ha_bar0):
@@ -2899,6 +3085,74 @@ def shadow_check_vol_squeeze(raw_bar0):
     if c < o:
         return "put"
     return None
+
+
+def _vol_squeeze_update_persistence(asset_name, raw_bar0):
+    """Updates and returns the length of this asset's CURRENT consecutive
+    closed-bar squeeze streak (vol_regime_ratio under
+    SHADOW_VOL_SQUEEZE_MAX_RATIO). Must be called exactly ONCE per newly
+    closed bar — from on_live_tick(), the single place this counter is
+    allowed to change — so that shadow_check_vol_squeeze_filtered() (called
+    from both the always-on shadow logger and vol_squeeze's live turn) can
+    read it as many times as it needs without ever double-counting the same
+    bar."""
+    counts = state.setdefault("vol_squeeze_persist_count", {})
+    ratio = raw_bar0.get("vol_regime_ratio")
+    if ratio is None or ratio >= SHADOW_VOL_SQUEEZE_MAX_RATIO:
+        counts[asset_name] = 0
+    else:
+        counts[asset_name] = counts.get(asset_name, 0) + 1
+    return counts[asset_name]
+
+
+def shadow_check_vol_squeeze_filtered(asset_name, raw_bar0):
+    """Idea #4, tightened per Dan's 2026-12-31 request, replacing
+    wick_rejection in the live 3-way rotation. Same underlying squeeze read
+    as shadow_check_vol_squeeze(), but only acts once:
+      1. PERSISTENCE — the squeeze has HELD for SHADOW_VOL_SQUEEZE_PERSIST_BARS
+         consecutive closed bars (_vol_squeeze_update_persistence() must
+         already have been called for this bar before this is), not just
+         shown up once on a single quiet tick, and
+      2. DECISIVENESS — the breakout bar itself closed with real conviction
+         (body_ratio >= SHADOW_VOL_SQUEEZE_MIN_BODY_RATIO), not a near-doji
+         that doesn't actually commit to a direction.
+    Purely a read of already-updated state — safe to call from both the
+    always-on shadow logger (for side-by-side comparison against the plain,
+    unfiltered vol_squeeze) and vol_squeeze's live turn, without risk of
+    double-counting anything. Returns 'call', 'put', or None."""
+    counts = state.get("vol_squeeze_persist_count", {})
+    if counts.get(asset_name, 0) < SHADOW_VOL_SQUEEZE_PERSIST_BARS:
+        return None
+    o, h, l, c = raw_bar0.get("open"), raw_bar0.get("high"), raw_bar0.get("low"), raw_bar0.get("close")
+    if o is None or c is None or h is None or l is None:
+        return None
+    full_range = h - l
+    if full_range <= 0:
+        return None
+    body_ratio = abs(c - o) / full_range
+    if body_ratio < SHADOW_VOL_SQUEEZE_MIN_BODY_RATIO:
+        return None
+    if c > o:
+        return "call"
+    if c < o:
+        return "put"
+    return None
+
+
+def _reset_recovery_turn_state(asset_name):
+    """Clears the per-asset confirmation-gated recovery-turn state (see the
+    RECOVERY-TURN CONFIRMATION STATE block in the initial `state` dict) —
+    called whenever a new recovery chain starts (a win resets the ladder
+    back to step 0) or the active asset changes, so confirmation progress
+    never leaks across chains or onto an asset it doesn't belong to.
+    vol_squeeze_persist_count is deliberately NOT touched here — it tracks
+    an ongoing market condition, not chain progress, so it only resets on
+    asset switch (see the reset sites that clear it directly)."""
+    if not asset_name:
+        return
+    state.get("tm_chain_turn_count", {}).pop(asset_name, None)
+    state.get("tm_confirm_streak", {}).pop(asset_name, None)
+    state.get("tm_confirm_pending", {}).pop(asset_name, None)
 
 
 def _shadow_fire(strategy, asset_name, direction, entry_price, entry_time, duration):
@@ -2956,6 +3210,20 @@ def _shadow_resolve_due(asset_name, price, tick_time):
             "entry_time": t["entry_time"], "expiry_time": t["expiry_time"],
             "duration": t["duration"], "outcome": outcome, "trade_id": t["id"],
         })
+
+        # ADDED (2026-12-31) — tick_momentum's silent confirmation-streak
+        # bookkeeping. A "tick_momentum_confirm" trade is one fired silently
+        # by tick_momentum's own turn (not the always-on background shadow
+        # logger) while it's building toward TM_CONFIRM_STREAK_NEEDED
+        # consecutive wins — see the tick_momentum_turn branch in the main
+        # trading loop. A WIN here extends that streak; a LOSS (or DRAW)
+        # resets it, same as any other losing attempt would. Either way,
+        # clearing tm_confirm_pending lets that turn fire (silently or for
+        # real) again next time it comes up.
+        if t["strategy"] == "tick_momentum_confirm":
+            streaks = state.setdefault("tm_confirm_streak", {})
+            streaks[asset_name] = (streaks.get(asset_name, 0) + 1) if outcome == "WIN" else 0
+            state.setdefault("tm_confirm_pending", {})[asset_name] = False
     state["shadow_trades"] = still_pending
 
 
@@ -3299,6 +3567,7 @@ async def background_order_watchdog(trade_id, stake, meta=None):
             state["consecutive_losses"] = 0   # reset streak on win
             state["trade_cycle_id"] = state.get("trade_cycle_id", 0) + 1
             smart_stake_on_reset_win()
+            _reset_recovery_turn_state(meta.get("asset", state.get("active_asset")))
         else:
             # Stake already deducted when trade fired — do NOT deduct again here.
             # Only increment the step and streak counters.
@@ -3395,6 +3664,7 @@ async def background_order_watchdog(trade_id, stake, meta=None):
                 state["consecutive_losses"] = 0
                 state["trade_cycle_id"] = state.get("trade_cycle_id", 0) + 1
                 smart_stake_on_reset_win()
+                _reset_recovery_turn_state(asset_name or state.get("active_asset"))
                 if asset_name:
                     state.setdefault("asset_stats", {}).setdefault(asset_name, {"wins":0,"losses":0,"draws":0})["wins"] = \
                         state["asset_stats"][asset_name].get("wins",0) + 1
@@ -3712,28 +3982,34 @@ async def strategy_loop():
                     # case it's wanted again later.
                     # -----------------------------------------------------------
                     if not in_cooldown and not state.get("is_paused"):
-                        # --- 3-WAY TURN-BASED HAND-OFF (updated 2026-12-30) ---
+                        # --- 3-WAY TURN-BASED HAND-OFF (updated 2026-12-31) ---
                         # Steps 0 and 1 (the first trade of a cycle, and the
                         # first recovery attempt after just one loss) are
                         # ALWAYS the real HA two-bar strategy, exactly as
                         # before. From step 2 onward (two losses deep this
                         # cycle), the real strategy, tick_momentum, and
-                        # wick_rejection take turns one at a time in a 3-way
+                        # vol_squeeze take turns one at a time in a 3-way
                         # rotation instead of all being eligible every step:
-                        # tick_momentum on step 2, wick_rejection on step 3,
-                        # the real strategy on step 4, tick_momentum on step
-                        # 5, and so on — by (step - 2) % 3. Whichever one
-                        # ISN'T on is completely skipped that step, even if it
-                        # also has a signal — this is turn-taking, not a
-                        # fallback. wick_rejection was folded in because it
-                        # was the best-performing shadow strategy overall and
-                        # specifically in the window right after a main-
-                        # strategy loss, same reasoning tick_momentum was
-                        # added for originally.
+                        # tick_momentum on step 2, vol_squeeze on step 3, the
+                        # real strategy on step 4, tick_momentum on step 5,
+                        # and so on — by (step - 2) % 3. Whichever one ISN'T
+                        # on is completely skipped that step, even if it also
+                        # has a signal — this is turn-taking, not a fallback.
+                        #
+                        # CHANGED (2026-12-31): wick_rejection no longer has
+                        # its own rotation slot — vol_squeeze (persistence +
+                        # decisiveness filtered, see
+                        # shadow_check_vol_squeeze_filtered()) took its place,
+                        # after forward-test data showed plain wick_rejection
+                        # underperforming both the real strategy and
+                        # tick_momentum on its own turn. wick_rejection itself
+                        # wasn't dropped — it's now blended directly into the
+                        # real strategy's own turn instead (see the `else`
+                        # branch below) rather than getting a standalone slot.
                         step = state["current_step"]
                         turn_idx = (step - 2) % 3 if step >= 2 else None
                         tick_momentum_turn = turn_idx == 0
-                        wick_rejection_turn = turn_idx == 1
+                        vol_squeeze_turn = turn_idx == 1
                         # turn_idx == 2, or step < 2, falls through to the
                         # real strategy's turn below.
 
@@ -3742,74 +4018,142 @@ async def strategy_loop():
                         htf_agreement = "n/a"
 
                         if tick_momentum_turn:
-                            # tick_momentum's turn — act on the freshest
-                            # not-yet-used shadow read for this asset as
-                            # soon as it's available. Not gated by a bar
-                            # closing on purpose: that intrabar speed is the
-                            # whole point of tick_momentum, and it's that
-                            # strategy's own turn now, not the HA strategy's.
-                            # Skipped (left for the next loop pass) if there
-                            # isn't a fresh-enough one yet.
+                            # tick_momentum's turn. CHANGED (2026-12-31): the
+                            # FIRST time this turn comes up in the current
+                            # recovery chain, it still fires directly off its
+                            # latest shadow read, exactly as before. Every
+                            # time it comes back around again in that SAME
+                            # chain, it now has to prove itself first: it
+                            # fires silently (a virtual trade, no money) and
+                            # only goes live once it's strung together
+                            # TM_CONFIRM_STREAK_NEEDED silent wins in a row —
+                            # resetting and retrying on any silent loss,
+                            # sitting out as long as it takes (the martingale
+                            # step just waits, see Dan's 2026-12-31 "it will
+                            # keep taking it till it wins 2 consecutively").
+                            # See _shadow_resolve_due()'s confirmation
+                            # bookkeeping and _reset_recovery_turn_state().
+                            tm_turn_count = state.setdefault("tm_chain_turn_count", {})
                             tm = state.get("shadow_tick_momentum_last", {}).get(asset_str)
-                            if (tm and not tm.get("used")
-                                    and (time.time() - tm.get("wall_time", 0)) <= RECOVERY_TICK_MOMENTUM_MAX_AGE):
-                                signal = tm["direction"]
-                                htf_agreement = "recovery:tick_momentum"
-                                tm["used"] = True
-                                logging.info(
-                                    f"🔁 TURN: tick_momentum's turn on {asset_str}, Step {step + 1} "
-                                    f"— using its last read ({signal.upper()})."
-                                )
-                        elif wick_rejection_turn:
-                            # wick_rejection's turn — unlike tick_momentum,
-                            # this reads directly off the last CLOSED HA bar
-                            # (same basis the real strategy uses), via
-                            # shadow_check_wick_rejection(), so it needs its
-                            # own closed-bar gate (last_processed_bar_wick)
-                            # rather than any cached "last read" — kept
-                            # entirely separate from last_processed_bar so
-                            # this turn and the real strategy's turn can
-                            # never skip each other's bar.
-                            wick_tf_state = state.get("bar_tracker", {}).get(asset_str)
-                            ha_closed_list = (wick_tf_state or {}).get("ha_closed") or []
+                            tm_fresh = (tm and not tm.get("used")
+                                        and (time.time() - tm.get("wall_time", 0)) <= RECOVERY_TICK_MOMENTUM_MAX_AGE)
+
+                            if tm_turn_count.get(asset_str, 0) == 0:
+                                # First time this chain — direct fire, exactly as before.
+                                if tm_fresh:
+                                    signal = tm["direction"]
+                                    htf_agreement = "recovery:tick_momentum"
+                                    tm["used"] = True
+                                    tm_turn_count[asset_str] = 1
+                                    logging.info(
+                                        f"🔁 TURN: tick_momentum's turn on {asset_str}, Step {step + 1} "
+                                        f"— using its last read ({signal.upper()})."
+                                    )
+                            elif state.get("tm_confirm_pending", {}).get(asset_str):
+                                pass  # a silent confirmation trade is still awaiting resolution — wait
+                            elif tm_fresh:
+                                streak = state.get("tm_confirm_streak", {}).get(asset_str, 0)
+                                if streak >= TM_CONFIRM_STREAK_NEEDED:
+                                    signal = tm["direction"]
+                                    htf_agreement = "recovery:tick_momentum"
+                                    tm["used"] = True
+                                    state.setdefault("tm_confirm_streak", {})[asset_str] = 0
+                                    tm_turn_count[asset_str] = tm_turn_count.get(asset_str, 0) + 1
+                                    logging.info(
+                                        f"🔁 TURN: tick_momentum's turn on {asset_str}, Step {step + 1} "
+                                        f"— confirmation streak met ({streak}/{TM_CONFIRM_STREAK_NEEDED}), firing live ({signal.upper()})."
+                                    )
+                                else:
+                                    tm["used"] = True
+                                    entry_tf_state = state.get("bar_tracker", {}).get(asset_str) or {}
+                                    entry_closed = entry_tf_state.get("closed") or []
+                                    if entry_closed:
+                                        state.setdefault("tm_confirm_pending", {})[asset_str] = True
+                                        _shadow_fire("tick_momentum_confirm", asset_str, tm["direction"],
+                                                     entry_closed[-1]["close"], time.time(),
+                                                     state.get("duration", chart_tf))
+                                        logging.info(
+                                            f"🔁 TURN: tick_momentum's turn on {asset_str}, Step {step + 1} "
+                                            f"— confirmation streak {streak}/{TM_CONFIRM_STREAK_NEEDED}, firing silently instead of live."
+                                        )
+                        elif vol_squeeze_turn:
+                            # vol_squeeze's turn (replaced wick_rejection,
+                            # 2026-12-31) — persistence + decisiveness
+                            # filtered, reading off the last CLOSED raw bar
+                            # for this asset (same basis shadow_check_vol_
+                            # squeeze always used), via
+                            # shadow_check_vol_squeeze_filtered(). Own
+                            # closed-bar gate (last_processed_bar_vol), kept
+                            # separate from last_processed_bar so this turn
+                            # and the real strategy's turn can never skip
+                            # each other's bar.
+                            vol_tf_state = state.get("bar_tracker", {}).get(asset_str)
+                            vol_closed_list = (vol_tf_state or {}).get("closed") or []
                             # Need >=2 closed bars, not just 1 — the downstream
                             # `if signal:` block below (shared by all three
-                            # turns) unconditionally reads ha_closed[-2] for
-                            # trade_meta logging, same requirement
-                            # check_bar_pattern_ha() already enforces for the
-                            # real strategy's own turn.
-                            if len(ha_closed_list) >= 2:
-                                wick_bar0 = ha_closed_list[-1]
-                                wick_bar0_start = wick_bar0.get("start")
-                                last_seen_wick = state["last_processed_bar_wick"].get(asset_str)
-                                if wick_bar0_start is not None and wick_bar0_start != last_seen_wick:
-                                    state["last_processed_bar_wick"][asset_str] = wick_bar0_start
-                                    wick_signal = shadow_check_wick_rejection(wick_bar0)
-                                    if wick_signal:
-                                        signal = wick_signal
-                                        htf_agreement = "recovery:wick_rejection"
+                            # turns) unconditionally reads ha_closed[-2]/
+                            # closed[-2] for trade_meta logging.
+                            if len(vol_closed_list) >= 2:
+                                vol_bar0 = vol_closed_list[-1]
+                                vol_bar0_start = vol_bar0.get("start")
+                                last_seen_vol = state["last_processed_bar_vol"].get(asset_str)
+                                if vol_bar0_start is not None and vol_bar0_start != last_seen_vol:
+                                    state["last_processed_bar_vol"][asset_str] = vol_bar0_start
+                                    vol_signal = shadow_check_vol_squeeze_filtered(asset_str, vol_bar0)
+                                    if vol_signal:
+                                        signal = vol_signal
+                                        htf_agreement = "recovery:vol_squeeze"
                                         logging.info(
-                                            f"🔁 TURN: wick_rejection's turn on {asset_str}, Step {step + 1} "
-                                            f"— signal {signal.upper()}."
+                                            f"🔁 TURN: vol_squeeze's turn on {asset_str}, Step {step + 1} "
+                                            f"— signal {signal.upper()} (persistence+decisiveness filtered)."
                                         )
                         else:
                             # The real strategy's turn (steps 0, 1, and every
-                            # third step from 4 onward) — unchanged: plain HA
-                            # two-bar pattern, no higher-timeframe gate (see
-                            # removal note above). Tracks the start-time of
-                            # the last bar already evaluated, so a closed bar
-                            # is only ever checked once — but if the pattern
-                            # is still true on the NEXT closed bar (a
-                            # genuinely new event), it fires again.
+                            # third step from 4 onward). Steps 0-1 stay
+                            # exactly as before — plain HA two-bar pattern, no
+                            # blend.
+                            #
+                            # CHANGED (2026-12-31): from step 4 onward, this
+                            # turn is now BLENDED with wick_rejection, which
+                            # reads that same just-closed bar0 HA bar for an
+                            # exhaustion/reversal read, in two roles: VETO —
+                            # if HA calls a continuation one way but bar0
+                            # itself shows a wick-rejection pattern pointing
+                            # the OPPOSITE way, that bar didn't actually
+                            # support a clean continuation, so it's skipped;
+                            # FALLBACK — if HA has no continuation pattern at
+                            # all this bar, but wick_rejection fires on that
+                            # same bar0, take that instead, catching reversal
+                            # setups HA's continuation-only logic can't see on
+                            # its own.
                             raw_signal, bar0_start = check_bar_pattern_ha(asset_str)
                             last_seen = state["last_processed_bar"].get(asset_str)
 
                             if bar0_start is not None and bar0_start != last_seen:
                                 state["last_processed_bar"][asset_str] = bar0_start
 
-                                if raw_signal:
-                                    signal = raw_signal
-                                    htf_agreement = "n/a"
+                                if step < 2:
+                                    if raw_signal:
+                                        signal = raw_signal
+                                        htf_agreement = "n/a"
+                                else:
+                                    ha_closed_list = (state.get("bar_tracker", {}).get(asset_str) or {}).get("ha_closed") or []
+                                    wick_dir = shadow_check_wick_rejection(ha_closed_list[-1]) if ha_closed_list else None
+                                    if raw_signal:
+                                        if wick_dir and wick_dir != raw_signal:
+                                            logging.info(
+                                                f"🧩 BLEND: HA said {raw_signal.upper()} on {asset_str} but bar0 shows a "
+                                                f"wick_rejection pointing {wick_dir.upper()} — skipping, bar didn't confirm."
+                                            )
+                                        else:
+                                            signal = raw_signal
+                                            htf_agreement = "blend:ha+wick_agree" if wick_dir else "n/a"
+                                    elif wick_dir:
+                                        signal = wick_dir
+                                        htf_agreement = "blend:wick_fallback"
+                                        logging.info(
+                                            f"🧩 BLEND: HA silent on {asset_str}, bar0 wick_rejection fired {wick_dir.upper()} — using it."
+                                        )
 
                         if signal:
                             tf_state = state["bar_tracker"][asset_str]
@@ -4114,6 +4458,11 @@ async def handle_request(request):
             state["bar_tracker"] = {}
             state["last_processed_bar"] = {}
             state["last_processed_bar_wick"] = {}
+            state["last_processed_bar_vol"] = {}
+            state["vol_squeeze_persist_count"] = {}
+            state["tm_chain_turn_count"] = {}
+            state["tm_confirm_streak"] = {}
+            state["tm_confirm_pending"] = {}
 
             # --- RESTART RECOVERY ---
             # If the previous run died with a trade in flight (pending_trade.json
@@ -4544,6 +4893,10 @@ async def handle_request(request):
             state.get("bar_tracker", {}).pop(new_asset, None)
             state.get("last_processed_bar", {}).pop(new_asset, None)
             state.get("last_processed_bar_wick", {}).pop(new_asset, None)
+            state.get("last_processed_bar_vol", {}).pop(new_asset, None)
+            state.get("vol_squeeze_persist_count", {}).pop(new_asset, None)
+            _reset_recovery_turn_state(old_asset)
+            _reset_recovery_turn_state(new_asset)
             state["last_bar_time"] = 0
 
             logging.info(
@@ -4619,6 +4972,10 @@ async def handle_request(request):
                 state.get("bar_tracker", {}).pop(new_asset, None)
                 state.get("last_processed_bar", {}).pop(new_asset, None)
                 state.get("last_processed_bar_wick", {}).pop(new_asset, None)
+                state.get("last_processed_bar_vol", {}).pop(new_asset, None)
+                state.get("vol_squeeze_persist_count", {}).pop(new_asset, None)
+                _reset_recovery_turn_state(old_asset)
+                _reset_recovery_turn_state(new_asset)
                 state["last_bar_time"] = 0
                 logging.info(
                     f"🔀 AUTO ASSET SWITCH: {old_asset} → {new_asset} (payout-driven) "
