@@ -331,6 +331,18 @@ state = {
     # time a row was logged for that asset (for the once-per-second throttle).
     "session_tick_buffer": {},
     "session_pattern_last_log": {},
+    # ADDED (2027-01-01, diagnostics pass) — per-asset/per-window rolling
+    # history of range_Ws values, used the same way VOL_HISTORY_LEN/
+    # range_history is used for bar0_vol_regime_ratio: each window's
+    # vol_regime_ratio_Ws compares THIS row's range to the average of the
+    # prior rows' ranges for that same window length, before this row's own
+    # range gets folded in for next time.
+    "session_pattern_range_history": {},
+    # Tick-level analog of get_ha_streak()'s streak_len/streak_dir, but
+    # built from consecutive LOGGED ROWS' 1-second net_move sign instead of
+    # consecutive closed bars (session-pattern logging has no bar
+    # boundaries to count) — {"dir": "call"/"put"/"flat", "len": int}.
+    "session_pattern_streak": {},
 
     # --- SINGLE-TAB LOCK (added 2026-12-26) --- Every PocketOption tab/
     # profile/browser on this machine talks to this SAME local engine, so
@@ -2977,7 +2989,20 @@ SESSION_PATTERN_LOG_INTERVAL = 1.0    # seconds between logged rows per asset �
 SESSION_PATTERN_LOG_PATH = "session_pattern_log.csv"
 _SESSION_PATTERN_FIELDS = ["timestamp", "asset", "price"]
 for _w in SESSION_PATTERN_WINDOWS:
-    _SESSION_PATTERN_FIELDS += [f"high_{_w}s", f"low_{_w}s", f"flips_{_w}s", f"net_move_{_w}s", f"tick_count_{_w}s"]
+    _SESSION_PATTERN_FIELDS += [
+        f"high_{_w}s", f"low_{_w}s", f"flips_{_w}s", f"net_move_{_w}s", f"tick_count_{_w}s",
+        # ADDED (2027-01-01, diagnostics pass) — per-window analogs of the
+        # existing per-bar diagnostics (bar0_body_ratio, bar0_vol_regime_ratio,
+        # bar0_decel_ratio), plus flip density (flips normalized by tick
+        # count, so windows with different tick rates stay comparable) —
+        # all requested by Dan so nothing from the per-bar diagnostics is
+        # left uncovered here, however small.
+        f"body_ratio_{_w}s", f"vol_regime_ratio_{_w}s", f"decel_ratio_{_w}s", f"flip_density_{_w}s",
+    ]
+# Tick-level streak analog — NOT per-window (one running streak per asset,
+# based on the 1-second window's net_move sign each time a row logs; see
+# "session_pattern_streak" in state). Logged once per row, same as price.
+_SESSION_PATTERN_FIELDS += ["tick_streak_dir", "tick_streak_len"]
 
 
 def log_session_pattern_csv(row: dict):
@@ -3001,9 +3026,32 @@ def _session_pattern_update(asset_name, tick_time, price):
     than SESSION_PATTERN_BUFFER_SECONDS, and — throttled to once every
     SESSION_PATTERN_LOG_INTERVAL seconds per asset — computes and logs, for
     EVERY window in SESSION_PATTERN_WINDOWS: the high, the low, the number of
-    direction flips, the net move, and how many ticks fed it. A window with
-    fewer than 2 ticks in it yet (e.g. right after start/asset switch) logs
-    blank for that window rather than a misleading zero."""
+    direction flips, the net move, how many ticks fed it, and (2027-01-01,
+    diagnostics pass) four more fields per window mirroring the existing
+    per-bar diagnostics so nothing from that side is left out here:
+
+      - body_ratio_Ws   — abs(net_move)/range, same formula as _body_ratio()
+                          but over this window instead of one closed bar.
+      - vol_regime_ratio_Ws — this window's range vs. the average of the
+                          PRIOR VOL_HISTORY_LEN rows' ranges for that same
+                          window length, same idea as bar0_vol_regime_ratio's
+                          range_history, kept separately per window length
+                          since a 1s range and a 60s range aren't comparable.
+      - decel_ratio_Ws  — same formula as _compute_tick_stats()'s decel_ratio
+                          (second-half move / first-half move, ticks split
+                          at the midpoint), computed on this window's ticks.
+      - flip_density_Ws — flips_Ws / tick_count_Ws, so windows with more or
+                          fewer ticks in them (feed rate varies) stay
+                          comparable to each other.
+
+    Plus one tick-level streak analog (not per-window): tick_streak_dir/
+    tick_streak_len, counting consecutive LOGGED ROWS whose 1-second window
+    net_move had the same sign — the closest tick-level equivalent of
+    get_ha_streak()'s bar-based streak_len/streak_dir, since session-pattern
+    logging has no bar boundaries to count streaks over.
+
+    A window with fewer than 2 ticks in it yet (e.g. right after start/asset
+    switch) logs blank for that window rather than a misleading zero."""
     buf = state.setdefault("session_tick_buffer", {}).setdefault(asset_name, deque())
     buf.append((tick_time, price))
     cutoff = tick_time - SESSION_PATTERN_BUFFER_SECONDS
@@ -3017,6 +3065,9 @@ def _session_pattern_update(asset_name, tick_time, price):
 
     row = {"timestamp": tick_time, "asset": asset_name, "price": price}
     buf_list = list(buf)
+    range_hist_by_w = state.setdefault("session_pattern_range_history", {}).setdefault(asset_name, {})
+    one_sec_net_move = None
+
     for w in SESSION_PATTERN_WINDOWS:
         window_start = tick_time - w
         window_prices = [p for (t, p) in buf_list if t >= window_start]
@@ -3026,7 +3077,12 @@ def _session_pattern_update(asset_name, tick_time, price):
             row[f"flips_{w}s"] = ""
             row[f"net_move_{w}s"] = ""
             row[f"tick_count_{w}s"] = len(window_prices)
+            row[f"body_ratio_{w}s"] = ""
+            row[f"vol_regime_ratio_{w}s"] = ""
+            row[f"decel_ratio_{w}s"] = ""
+            row[f"flip_density_{w}s"] = ""
             continue
+
         flips = 0
         last_dir = 0
         for i in range(1, len(window_prices)):
@@ -3037,11 +3093,67 @@ def _session_pattern_update(asset_name, tick_time, price):
             if last_dir != 0 and cur_dir != last_dir:
                 flips += 1
             last_dir = cur_dir
-        row[f"high_{w}s"] = max(window_prices)
-        row[f"low_{w}s"] = min(window_prices)
+
+        w_high = max(window_prices)
+        w_low = min(window_prices)
+        net_move = window_prices[-1] - window_prices[0]
+        tick_count = len(window_prices)
+
+        row[f"high_{w}s"] = w_high
+        row[f"low_{w}s"] = w_low
         row[f"flips_{w}s"] = flips
-        row[f"net_move_{w}s"] = round(window_prices[-1] - window_prices[0], 6)
-        row[f"tick_count_{w}s"] = len(window_prices)
+        row[f"net_move_{w}s"] = round(net_move, 6)
+        row[f"tick_count_{w}s"] = tick_count
+        row[f"flip_density_{w}s"] = round(flips / tick_count, 4)
+
+        if w == 1:
+            one_sec_net_move = net_move
+
+        # body_ratio_Ws — same formula as _body_ratio(): decisiveness of the
+        # net move relative to how far price actually ranged in the window.
+        w_range = w_high - w_low
+        row[f"body_ratio_{w}s"] = round(abs(net_move) / w_range, 4) if w_range > 0 else 0.0
+
+        # vol_regime_ratio_Ws — this window's range vs. the rolling average
+        # of its own PRIOR ranges (per window length), mirroring
+        # bar0_vol_regime_ratio's range_history exactly, just keyed per w.
+        hist = range_hist_by_w.setdefault(w, deque(maxlen=VOL_HISTORY_LEN))
+        avg_prior_range = (sum(hist) / len(hist)) if hist else None
+        row[f"vol_regime_ratio_{w}s"] = (
+            round(w_range / avg_prior_range, 4) if avg_prior_range and avg_prior_range > 0 else ""
+        )
+        hist.append(w_range)
+
+        # decel_ratio_Ws — same formula as _compute_tick_stats()'s
+        # decel_ratio, on this window's own ticks, split at the midpoint.
+        if tick_count < 4:
+            row[f"decel_ratio_{w}s"] = ""
+        else:
+            mid = tick_count // 2
+            first_half_move = window_prices[mid] - window_prices[0]
+            second_half_move = window_prices[-1] - window_prices[mid]
+            row[f"decel_ratio_{w}s"] = (
+                round(second_half_move / first_half_move, 4) if first_half_move != 0 else 0.0
+            )
+
+    # Tick-level streak analog, built once per logged row from the 1s
+    # window's net_move sign (falls back to "flat"/0 if the 1s window
+    # wasn't populated yet, same as get_ha_streak()'s own "flat" handling).
+    streaks = state.setdefault("session_pattern_streak", {})
+    prev = streaks.get(asset_name, {"dir": None, "len": 0})
+    if one_sec_net_move is None or one_sec_net_move == 0:
+        cur_dir = "flat"
+    else:
+        cur_dir = "call" if one_sec_net_move > 0 else "put"
+    if cur_dir == "flat":
+        new_len = 0
+    elif prev["dir"] == cur_dir:
+        new_len = prev["len"] + 1
+    else:
+        new_len = 1
+    streaks[asset_name] = {"dir": cur_dir, "len": new_len}
+    row["tick_streak_dir"] = cur_dir
+    row["tick_streak_len"] = new_len
 
     log_session_pattern_csv(row)
 
