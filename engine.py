@@ -256,23 +256,35 @@ state = {
                                    # wick_rejection in the rotation, see
                                    # shadow_check_vol_squeeze_filtered()).
 
-    # --- RECOVERY-TURN CONFIRMATION STATE (ADDED 2026-12-31) ---
+    # --- RECOVERY-TURN CONFIRMATION STATE (ADDED 2026-12-31, CHANGED
+    # 2027-01-02) ---
     # tick_momentum's turn now behaves differently depending on how many
     # times it's already come up within the CURRENT recovery chain: the
     # FIRST time (per chain) it still fires directly off its latest shadow
     # read, same as always. Every time it comes back around again in that
     # same chain, it instead has to prove itself first — it fires silently
-    # (a virtual trade, no money) and only goes live once it's strung
-    # together TM_CONFIRM_STREAK_NEEDED silent wins in a row, resetting and
-    # retrying on any silent loss, sitting out as long as it takes. All
-    # three dicts below are per-asset and get cleared whenever a chain ends
-    # (a win resets the ladder) or the active asset changes — see
-    # _reset_recovery_turn_state().
+    # (a virtual trade, no money) first.
+    #
+    # CHANGED (2027-01-02): previously needed TM_CONFIRM_STREAK_NEEDED (2)
+    # consecutive silent WINS before going live. Checked against 109 real
+    # tick_momentum(+confirm) shadow trades in sequence (2027-01-02 batch):
+    # winning did NOT predict winning again (45.1% after 1 prior win, 45.5%
+    # after 2 — both BELOW the 51.0% baseline, and 22.2% after 3), while
+    # LOSING did (57.4% after 1 prior loss, 60.0% after 2) — the opposite of
+    # what the win-streak requirement assumed. So this now fires live the
+    # turn immediately after a single silent LOSS, instead of after two
+    # silent wins. Still sits out (retrying silently) for as long as its
+    # silent reads keep winning, same "wait it out" shape as before — just
+    # flipped which outcome it's waiting for. All dicts below are per-asset
+    # and get cleared whenever a chain ends (a win resets the ladder) or the
+    # active asset changes — see _reset_recovery_turn_state().
     "tm_chain_turn_count": {},  # Per asset — how many times tick_momentum's
                                 # turn has gone live so far THIS chain. 0 =>
                                 # next time is the direct-fire turn.
-    "tm_confirm_streak": {},    # Per asset — consecutive silent wins built up
-                                # so far toward TM_CONFIRM_STREAK_NEEDED.
+    "tm_confirm_last_loss": {}, # Per asset — True if the most recently
+                                # RESOLVED silent confirmation trade came
+                                # back a LOSS (the condition now required
+                                # before the next turn fires live).
     "tm_confirm_pending": {},   # Per asset — True while a silent confirmation
                                 # trade placed by this logic is still awaiting
                                 # resolution, so a second one is never fired
@@ -1228,7 +1240,10 @@ def apply_recovered_result(pend, res, source="page"):
         _stat("draws")
         state["daily_profit"] += stake  # stake was deducted at placement; a draw returns it
         log_trade_csv({**meta, "timestamp": time.time(), "stake": stake,
-                       "trade_id": trade_id, "outcome": "DRAW", "net_profit": 0})
+                       "trade_id": trade_id, "outcome": "DRAW", "net_profit": 0,
+                       "post_entry_agree": _post_entry_agreement(
+                           meta.get("asset"), meta.get("direction"),
+                           meta.get("entry_time"), meta.get("raw_bar0_close"))})
     elif outcome == "WIN":
         returned = float(res.get("returned") or 0)
         if returned <= stake:
@@ -1241,7 +1256,10 @@ def apply_recovered_result(pend, res, source="page"):
         log_activity(f"WIN on {meta.get('asset', state.get('active_asset'))} — net +${net:.2f}", category="trade", asset=meta.get('asset', state.get('active_asset')), cycle=state.get("trade_cycle_id", 0))
         _stat("wins")
         log_trade_csv({**meta, "timestamp": time.time(), "stake": stake,
-                       "trade_id": trade_id, "outcome": "WIN", "net_profit": net})
+                       "trade_id": trade_id, "outcome": "WIN", "net_profit": net,
+                       "post_entry_agree": _post_entry_agreement(
+                           meta.get("asset"), meta.get("direction"),
+                           meta.get("entry_time"), meta.get("raw_bar0_close"))})
         state["current_step"] = 0
         state["consecutive_losses"] = 0
         state["trade_cycle_id"] = state.get("trade_cycle_id", 0) + 1
@@ -1259,7 +1277,10 @@ def apply_recovered_result(pend, res, source="page"):
         log_activity(f"LOSS on {meta.get('asset', state.get('active_asset'))} — now Step {state['current_step']} (streak {state['consecutive_losses']})", category="trade", asset=meta.get('asset', state.get('active_asset')), cycle=state.get("trade_cycle_id", 0))
         _stat("losses")
         log_trade_csv({**meta, "timestamp": time.time(), "stake": stake,
-                       "trade_id": trade_id, "outcome": "LOSS", "net_profit": -stake})
+                       "trade_id": trade_id, "outcome": "LOSS", "net_profit": -stake,
+                       "post_entry_agree": _post_entry_agreement(
+                           meta.get("asset"), meta.get("direction"),
+                           meta.get("entry_time"), meta.get("raw_bar0_close"))})
 
         # Same next-step checks as a live loss.
         virtual_balance = state.get("funds_to_risk", 0) + state.get("daily_profit", 0)
@@ -2319,6 +2340,12 @@ def on_live_tick(data):
         closed_bar = _advance_bar_tracker(tf_state, tf, price, tick_time)
         _advance_bar_tracker(htf_state, htf, price, tick_time)
 
+        # BAD-STRETCH COMPOSITE (added 2027-01-02, per Dan) — logging only,
+        # see the comment block above _bad_stretch_update() for what this
+        # is and why it's not gating anything yet.
+        if closed_bar:
+            _bad_stretch_update(asset_name, closed_bar)
+
         # --- SHADOW STRATEGIES: resolve any virtual trades (any asset, any
         # strategy) whose expiry has passed, every single tick. Pure
         # observation — see _shadow_resolve_due(). ---
@@ -2783,6 +2810,12 @@ _SIGNAL_LOG_FIELDS = [
     "bar0_vol_regime_ratio",
     # --- Asset-info fields (added 2026-12-24) ---
     "asset_tradable", "asset_type", "asset_allowed_expiries", "duration_allowed",
+    # --- Early-tick agreement (added 2027-01-02) — see _early_tick_agreement() ---
+    "early_tick_agree",
+    # --- Post-entry agreement (added 2027-01-02) — see _post_entry_agreement().
+    # entry_time is logged alongside it mainly so the check can be reproduced/
+    # audited from the CSV alone, not because anything else reads it back.
+    "entry_time", "post_entry_agree",
 ]
 
 
@@ -2929,17 +2962,56 @@ SHADOW_VOL_SQUEEZE_MIN_BODY_RATIO = 0.35   # the breakout bar itself must close 
                                             # out a near-doji close that doesn't
                                             # actually commit to a direction)
 
-TM_CONFIRM_STREAK_NEEDED = 2   # consecutive SILENT tick_momentum wins required,
-                                # from the second time its turn recurs in a chain
-                                # onward, before the next one is allowed to fire
-                                # for real. See the tick_momentum_turn branch and
-                                # _shadow_resolve_due()'s confirmation bookkeeping.
+# CHANGED (2027-01-02): TM_CONFIRM_STREAK_NEEDED (previously 2 consecutive
+# silent WINS required) removed — see the RECOVERY-TURN CONFIRMATION STATE
+# comment in the initial `state` dict for why. The condition is now a single
+# silent LOSS (tracked via "tm_confirm_last_loss"), not a count, so there's
+# no threshold constant left to tune here.
 
 SHADOW_LOG_PATH = "shadow_strategies_log.csv"
 _SHADOW_LOG_FIELDS = [
     "timestamp", "strategy", "asset", "direction", "entry_price", "exit_price",
     "entry_time", "expiry_time", "duration", "outcome", "trade_id",
+    # --- Early-tick agreement (added 2027-01-02) — see _early_tick_agreement() ---
+    "early_tick_agree",
+    # --- Post-entry agreement (added 2027-01-02) — see _post_entry_agreement() ---
+    "post_entry_agree",
 ]
+
+_shadow_log_header_checked = False  # see _ensure_shadow_log_header() below
+
+
+def _ensure_shadow_log_header():
+    """Same one-time in-place header fix as _ensure_signal_log_header(),
+    applied here too now that _SHADOW_LOG_FIELDS has grown past its
+    original shape (added 2027-01-02, adding early_tick_agree) — without
+    this, every row written from here on would have one more value than
+    the file's existing header names, the same ragged-CSV problem already
+    hit once on session_pattern_log.csv. Rewrites ONLY the first line, in
+    place; every data row is left untouched (they're always written with
+    the CURRENT field list regardless)."""
+    global _shadow_log_header_checked
+    if _shadow_log_header_checked:
+        return
+    _shadow_log_header_checked = True
+    try:
+        if not os.path.exists(SHADOW_LOG_PATH):
+            return
+        with open(SHADOW_LOG_PATH, "r", newline="", encoding="utf-8") as f:
+            lines = f.readlines()
+        if not lines:
+            return
+        current_header = lines[0].rstrip("\r\n").split(",")
+        if current_header != _SHADOW_LOG_FIELDS:
+            lines[0] = ",".join(_SHADOW_LOG_FIELDS) + "\n"
+            with open(SHADOW_LOG_PATH, "w", newline="", encoding="utf-8") as f:
+                f.writelines(lines)
+            logging.info(
+                f"🛠️ shadow_strategies_log.csv header fixed in place: was {len(current_header)} "
+                f"columns, now {len(_SHADOW_LOG_FIELDS)} — no data rows were changed."
+            )
+    except Exception as e:
+        logging.debug(f"_ensure_shadow_log_header failed (non-fatal): {e}")
 
 
 def log_shadow_trade_csv(row: dict):
@@ -2947,6 +3019,7 @@ def log_shadow_trade_csv(row: dict):
     on purpose, so shadow/experimental results never mix with or get
     mistaken for real trade history."""
     try:
+        _ensure_shadow_log_header()
         file_exists = os.path.exists(SHADOW_LOG_PATH)
         with open(SHADOW_LOG_PATH, "a", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=_SHADOW_LOG_FIELDS)
@@ -3005,18 +3078,55 @@ for _w in SESSION_PATTERN_WINDOWS:
 _SESSION_PATTERN_FIELDS += ["tick_streak_dir", "tick_streak_len"]
 
 
+_session_pattern_header_verified = False  # checked once per process start, see below
+
+
 def log_session_pattern_csv(row: dict):
     """One row per asset, at most once every SESSION_PATTERN_LOG_INTERVAL
     seconds. Separate file, same reasoning as log_shadow_trade_csv — this
     never gates a trade, it's purely for spotting a session-specific rhythm
-    later."""
+    later.
+
+    FIXED (2027-01-01): a header is normally only ever written once, the
+    moment this file is first created. But this file's row shape has
+    already changed once (adding body_ratio_Ws/vol_regime_ratio_Ws/
+    decel_ratio_Ws/flip_density_Ws/tick_streak_* on top of the original
+    per-window fields), and a restart onto a NEW field list just kept
+    appending rows under the OLD header without either side noticing — a
+    ragged CSV (wrong field count past that point) that a straight
+    pd.read_csv can't open. So, once per process start, the file's actual
+    first line gets compared against the CURRENT field list; if they don't
+    match, a blank separator line plus a fresh header goes in before the
+    new rows, so the file stays self-describing from that point on (readable
+    in clearly-marked sections) instead of silently misaligning."""
+    global _session_pattern_header_verified
     try:
         file_exists = os.path.exists(SESSION_PATTERN_LOG_PATH)
+        needs_header = not file_exists
+
+        if file_exists and not _session_pattern_header_verified:
+            try:
+                with open(SESSION_PATTERN_LOG_PATH, "r", encoding="utf-8") as rf:
+                    existing_header = rf.readline().strip().split(",")
+            except Exception:
+                existing_header = []
+            if existing_header != _SESSION_PATTERN_FIELDS:
+                needs_header = True
+                logging.warning(
+                    "session_pattern_log.csv's field list changed since this file was last "
+                    "written to — starting a new, freshly-headered section instead of silently "
+                    "misaligning rows under the old header."
+                )
+
         with open(SESSION_PATTERN_LOG_PATH, "a", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=_SESSION_PATTERN_FIELDS)
-            if not file_exists:
+            if needs_header:
+                if file_exists:
+                    f.write("\n")  # blank line marks the start of a new section
                 writer.writeheader()
             writer.writerow({k: row.get(k, "") for k in _SESSION_PATTERN_FIELDS})
+
+        _session_pattern_header_verified = True
     except Exception as e:
         logging.debug(f"log_session_pattern_csv failed: {e}")
 
@@ -3157,6 +3267,230 @@ def _session_pattern_update(asset_name, tick_time, price):
 
     log_session_pattern_csv(row)
 
+    # Cached for _bad_stretch_update() to reuse without recomputing — this
+    # function is throttled to once a second per asset, while bars close
+    # less often than that anyway, so there's always a reasonably fresh
+    # flip_density reading sitting here by the time a bar closes.
+    state.setdefault("session_pattern_latest", {})[asset_name] = {
+        "flip_density_10s": row.get("flip_density_10s", ""),
+        "flip_density_30s": row.get("flip_density_30s", ""),
+    }
+
+
+# =============================================================================
+# BAD-STRETCH COMPOSITE (added 2027-01-02, per Dan) — LOGGING ONLY, never
+# gates or pauses anything. Follow-up to the decel_ratio gate: checking the
+# 7/8-loss chains in the 2027-01-02 signal_log showed that a single bar's own
+# diagnostics (decel_ratio, reversal_ratio, vol_regime_ratio) read no
+# differently inside those chains than outside them — a "bad stretch" isn't
+# something one bar announces on its own. What the earlier, very first
+# 10-loss chain DID show, and what flip_density_10s's real (if modest) edge
+# against actual trade outcomes also pointed at, is that it shows up as a
+# RUN of behavior over several seconds to several bars, not a single
+# snapshot. This logs three such rolling reads per asset, every time a bar
+# closes on the trade timeframe, so they can be checked against real
+# win/loss the same way decel_ratio was before anything is ever gated on
+# them:
+#   - decel_fail_rate_lastN — fraction of the last BAD_STRETCH_BAR_HISTORY_LEN
+#     closed bars (any asset, regardless of whose turn it was) with
+#     decel_ratio <= 0 (see the decel_ratio gate's own reasoning above).
+#   - reversal_ratio_trend_lastN — avg reversal_ratio (reversal_count/
+#     tick_count) over the second half of that same bar history minus the
+#     first half; positive means it's been getting choppier bar over bar,
+#     negative means it's been calming down.
+#   - flip_density_10s/30s — pulled straight from session_pattern_latest
+#     (the continuous tick-level read, independent of bar closes or whose
+#     turn it is), not recomputed here.
+# No combined "score" is logged — there's no data yet to justify any
+# particular weighting between these three, so they're kept as separate
+# columns to check individually (and against each other) once enough real
+# trades have happened alongside them.
+# =============================================================================
+BAD_STRETCH_BAR_HISTORY_LEN = 8  # closed bars of decel_ratio/reversal_ratio history kept per asset
+
+BAD_STRETCH_LOG_PATH = "bad_stretch_log.csv"
+_BAD_STRETCH_FIELDS = [
+    "timestamp", "asset", "bars_in_history",
+    "decel_ratio_last", "decel_fail_rate_lastN",
+    "reversal_ratio_last", "reversal_ratio_trend_lastN",
+    "flip_density_10s", "flip_density_30s",
+]
+
+_bad_stretch_header_checked = False  # same once-per-process header-mismatch check as the other logs
+
+
+def log_bad_stretch_csv(row: dict):
+    """Mirrors log_session_pattern_csv()'s header-mismatch handling exactly
+    (blank line + fresh header if the field list ever changes) — see that
+    function's own docstring for why. Logging only, never gates a trade."""
+    global _bad_stretch_header_checked
+    try:
+        file_exists = os.path.exists(BAD_STRETCH_LOG_PATH)
+        needs_header = not file_exists
+
+        if file_exists and not _bad_stretch_header_checked:
+            try:
+                with open(BAD_STRETCH_LOG_PATH, "r", encoding="utf-8") as rf:
+                    existing_header = rf.readline().strip().split(",")
+            except Exception:
+                existing_header = []
+            if existing_header != _BAD_STRETCH_FIELDS:
+                needs_header = True
+                logging.warning(
+                    "bad_stretch_log.csv's field list changed since this file was last "
+                    "written to — starting a new, freshly-headered section instead of silently "
+                    "misaligning rows under the old header."
+                )
+
+        with open(BAD_STRETCH_LOG_PATH, "a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=_BAD_STRETCH_FIELDS)
+            if needs_header:
+                if file_exists:
+                    f.write("\n")
+                writer.writeheader()
+            writer.writerow({k: row.get(k, "") for k in _BAD_STRETCH_FIELDS})
+
+        _bad_stretch_header_checked = True
+    except Exception as e:
+        logging.debug(f"log_bad_stretch_csv failed: {e}")
+
+
+def _bad_stretch_update(asset_name, closed_bar):
+    """Called once per asset every time a NEW bar closes on the trade
+    timeframe (see on_live_tick()). Appends this bar's decel_ratio/
+    reversal_ratio to a short rolling history and logs the composite reads
+    described above. Pure logging — reads closed_bar["tick_stats"], already
+    computed by _advance_bar_tracker(), nothing new measured here."""
+    tick_stats = closed_bar.get("tick_stats") or {}
+    tick_count = tick_stats.get("tick_count", 0)
+    decel_ratio = tick_stats.get("decel_ratio", 0.0)
+    reversal_ratio = (tick_stats.get("reversal_count", 0) / tick_count) if tick_count else 0.0
+
+    hist = state.setdefault("bad_stretch_bar_history", {}).setdefault(
+        asset_name, deque(maxlen=BAD_STRETCH_BAR_HISTORY_LEN)
+    )
+    hist.append({"decel_ratio": decel_ratio, "reversal_ratio": reversal_ratio})
+
+    n = len(hist)
+    decel_fail_rate = sum(1 for b in hist if b["decel_ratio"] <= 0) / n
+
+    if n >= 4:
+        mid = n // 2
+        first_half = [b["reversal_ratio"] for b in list(hist)[:mid]]
+        second_half = [b["reversal_ratio"] for b in list(hist)[mid:]]
+        reversal_ratio_trend = round(
+            (sum(second_half) / len(second_half)) - (sum(first_half) / len(first_half)), 4
+        )
+    else:
+        reversal_ratio_trend = ""
+
+    latest_session = state.get("session_pattern_latest", {}).get(asset_name, {})
+
+    row = {
+        "timestamp": closed_bar.get("start", time.time()),
+        "asset": asset_name,
+        "bars_in_history": n,
+        "decel_ratio_last": decel_ratio,
+        "decel_fail_rate_lastN": round(decel_fail_rate, 4),
+        "reversal_ratio_last": round(reversal_ratio, 4),
+        "reversal_ratio_trend_lastN": reversal_ratio_trend,
+        "flip_density_10s": latest_session.get("flip_density_10s", ""),
+        "flip_density_30s": latest_session.get("flip_density_30s", ""),
+    }
+    log_bad_stretch_csv(row)
+
+
+# ADDED (2027-01-02) — per Dan's "build this" on the early-tick/reversal
+# discussion from 2027-01-01: rather than inferring from two separate
+# datasets (the session-pattern population stats vs. signal_log/shadow
+# outcomes), log the SAME same-side/reversal read directly on every live
+# AND shadow trade, at its own entry moment, so it becomes a column sitting
+# right next to win/loss — "did trades where the early tick agreed with the
+# trade's own direction win more than trades where it didn't?" becomes a
+# single direct query instead of an inference.
+EARLY_TICK_LOOKBACK_SEC = 3   # matches the "last 3 seconds" read discussed
+
+
+def _early_tick_agreement(asset_name, direction, at_time):
+    """Whether the raw tick movement in the EARLY_TICK_LOOKBACK_SEC seconds
+    up to `at_time` already agreed with `direction` ('call'/'put') BEFORE
+    this trade fired. Reuses the SAME rolling tick buffer session-pattern
+    logging already keeps (state["session_tick_buffer"]) — no new buffer of
+    its own, and this never gates anything, pure logging like everything
+    else in this block.
+
+    Returns "agree", "disagree", "flat" (net move was exactly zero), or
+    "insufficient_data" (fewer than 2 ticks in that window — e.g. right
+    after an asset switch, or the buffer hasn't caught up yet)."""
+    buf = state.get("session_tick_buffer", {}).get(asset_name)
+    if not buf:
+        return "insufficient_data"
+    window_start = at_time - EARLY_TICK_LOOKBACK_SEC
+    prices = [p for (t, p) in buf if window_start <= t <= at_time]
+    if len(prices) < 2:
+        return "insufficient_data"
+    net_move = prices[-1] - prices[0]
+    if net_move == 0:
+        return "flat"
+    same_side = (net_move > 0 and direction == "call") or (net_move < 0 and direction == "put")
+    return "agree" if same_side else "disagree"
+
+
+# ADDED (2027-01-02), per Dan's "first three trades, first 3 seconds of 10
+# seconds" question: _early_tick_agreement() above looks BACKWARD from entry
+# (tick movement before the trade ever fired). This looks FORWARD instead —
+# whether real price movement in the POST_ENTRY_LOOKAHEAD_SEC seconds AFTER
+# entry already agreed with the trade's direction, i.e. did the trade
+# immediately start moving the right way once it was actually live.
+#
+# Checked against a partial sample (158 of 579 first-three-trade signals,
+# limited by session-pattern coverage that day): trades right immediately
+# after entry still flipped before expiry 48.8% of the time (barely better
+# than a coin flip), while trades wrong immediately after entry recovered
+# only 44.7% of the time (55.3% stayed wrong) — a real, if still thin-sample,
+# asymmetry. This logs the same read on every live and shadow trade going
+# forward for full coverage instead of that partial reconstruction.
+POST_ENTRY_LOOKAHEAD_SEC = 3        # matches EARLY_TICK_LOOKBACK_SEC's "3 seconds",
+                                     # just measured after entry instead of before
+POST_ENTRY_MATCH_TOLERANCE_SEC = 1.5  # how close a buffered tick must be to
+                                     # entry_time+POST_ENTRY_LOOKAHEAD_SEC to count
+                                     # as "the" reading for that moment
+
+
+def _post_entry_agreement(asset_name, direction, entry_time, entry_price):
+    """Whether real price movement in the POST_ENTRY_LOOKAHEAD_SEC seconds
+    AFTER entry already agreed with `direction`. MUST be called at
+    resolution time (after the trade's own expiry), not at signal time —
+    the ticks this needs haven't happened yet when a trade fires. By
+    resolution, entry_time+POST_ENTRY_LOOKAHEAD_SEC is safely still inside
+    session-pattern's SESSION_PATTERN_BUFFER_SECONDS trailing window for any
+    realistic trade duration. Reuses the same rolling tick buffer as
+    _early_tick_agreement() — no new buffer of its own — and never gates
+    anything, pure logging.
+
+    Returns "agree", "disagree", "flat" (price unchanged), or
+    "insufficient_data" (no buffered tick close enough to
+    entry_time+POST_ENTRY_LOOKAHEAD_SEC, or entry_time/entry_price missing)."""
+    if entry_time is None or entry_price is None:
+        return "insufficient_data"
+    buf = state.get("session_tick_buffer", {}).get(asset_name)
+    if not buf:
+        return "insufficient_data"
+    target_time = entry_time + POST_ENTRY_LOOKAHEAD_SEC
+    best = None
+    best_dt = None
+    for (t, p) in buf:
+        dt = abs(t - target_time)
+        if dt <= POST_ENTRY_MATCH_TOLERANCE_SEC and (best_dt is None or dt < best_dt):
+            best, best_dt = p, dt
+    if best is None:
+        return "insufficient_data"
+    moved = best - entry_price
+    if moved == 0:
+        return "flat"
+    same_side = (moved > 0 and direction == "call") or (moved < 0 and direction == "put")
+    return "agree" if same_side else "disagree"
+
 
 def shadow_check_wick_rejection(ha_bar0):
     """Idea #2. Small body + one long wick on the just-closed HA bar ->
@@ -3263,7 +3597,7 @@ def _reset_recovery_turn_state(asset_name):
     if not asset_name:
         return
     state.get("tm_chain_turn_count", {}).pop(asset_name, None)
-    state.get("tm_confirm_streak", {}).pop(asset_name, None)
+    state.get("tm_confirm_last_loss", {}).pop(asset_name, None)
     state.get("tm_confirm_pending", {}).pop(asset_name, None)
 
 
@@ -3321,20 +3655,24 @@ def _shadow_resolve_due(asset_name, price, tick_time):
             "direction": t["direction"], "entry_price": entry_price, "exit_price": price,
             "entry_time": t["entry_time"], "expiry_time": t["expiry_time"],
             "duration": t["duration"], "outcome": outcome, "trade_id": t["id"],
+            "early_tick_agree": _early_tick_agreement(asset_name, t["direction"], t["entry_time"]),
+            "post_entry_agree": _post_entry_agreement(asset_name, t["direction"], t["entry_time"], t["entry_price"]),
         })
 
-        # ADDED (2026-12-31) — tick_momentum's silent confirmation-streak
-        # bookkeeping. A "tick_momentum_confirm" trade is one fired silently
-        # by tick_momentum's own turn (not the always-on background shadow
-        # logger) while it's building toward TM_CONFIRM_STREAK_NEEDED
-        # consecutive wins — see the tick_momentum_turn branch in the main
-        # trading loop. A WIN here extends that streak; a LOSS (or DRAW)
-        # resets it, same as any other losing attempt would. Either way,
-        # clearing tm_confirm_pending lets that turn fire (silently or for
-        # real) again next time it comes up.
+        # ADDED (2026-12-31), CHANGED (2027-01-02) — tick_momentum's silent
+        # confirmation bookkeeping. A "tick_momentum_confirm" trade is one
+        # fired silently by tick_momentum's own turn (not the always-on
+        # background shadow logger) while it's waiting for the condition
+        # that lets the next turn go live — see the tick_momentum_turn
+        # branch in the main trading loop and the RECOVERY-TURN
+        # CONFIRMATION STATE comment in the initial `state` dict for why
+        # this flipped from "needs 2 silent wins" to "needs 1 silent loss".
+        # Records whether THIS silent trade came back a LOSS — a DRAW
+        # counts as not-a-loss here (no clean evidence either way). Either
+        # way, clearing tm_confirm_pending lets that turn fire (silently or
+        # for real) again next time it comes up.
         if t["strategy"] == "tick_momentum_confirm":
-            streaks = state.setdefault("tm_confirm_streak", {})
-            streaks[asset_name] = (streaks.get(asset_name, 0) + 1) if outcome == "WIN" else 0
+            state.setdefault("tm_confirm_last_loss", {})[asset_name] = (outcome == "LOSS")
             state.setdefault("tm_confirm_pending", {})[asset_name] = False
     state["shadow_trades"] = still_pending
 
@@ -3660,7 +3998,10 @@ async def background_order_watchdog(trade_id, stake, meta=None):
             # since neither side won and the full stake should be returned.
             state["daily_profit"] += stake
             log_trade_csv({**meta, "timestamp": time.time(), "stake": stake,
-                           "trade_id": trade_id, "outcome": "DRAW", "net_profit": 0})
+                           "trade_id": trade_id, "outcome": "DRAW", "net_profit": 0,
+                           "post_entry_agree": _post_entry_agreement(
+                               meta.get("asset"), meta.get("direction"),
+                               meta.get("entry_time"), meta.get("raw_bar0_close"))})
             # Draw: leave consecutive_losses unchanged, don't reset it
         elif "win" in status_str or raw_payout > stake:
             state["last_raw_payout"] = raw_payout if raw_payout > stake else (raw_payout + stake)
@@ -3674,7 +4015,10 @@ async def background_order_watchdog(trade_id, stake, meta=None):
                          category="trade", asset=meta.get('asset', state.get('active_asset')), cycle=state.get("trade_cycle_id", 0))
             _update_asset_stats("wins")
             log_trade_csv({**meta, "timestamp": time.time(), "stake": stake,
-                           "trade_id": trade_id, "outcome": "WIN", "net_profit": net})
+                           "trade_id": trade_id, "outcome": "WIN", "net_profit": net,
+                           "post_entry_agree": _post_entry_agreement(
+                               meta.get("asset"), meta.get("direction"),
+                               meta.get("entry_time"), meta.get("raw_bar0_close"))})
             state["current_step"] = 0
             state["consecutive_losses"] = 0   # reset streak on win
             state["trade_cycle_id"] = state.get("trade_cycle_id", 0) + 1
@@ -3692,7 +4036,10 @@ async def background_order_watchdog(trade_id, stake, meta=None):
                          category="trade", asset=meta.get('asset', state.get('active_asset')), cycle=state.get("trade_cycle_id", 0))
             _update_asset_stats("losses")
             log_trade_csv({**meta, "timestamp": time.time(), "stake": stake,
-                           "trade_id": trade_id, "outcome": "LOSS", "net_profit": -stake})
+                           "trade_id": trade_id, "outcome": "LOSS", "net_profit": -stake,
+                           "post_entry_agree": _post_entry_agreement(
+                               meta.get("asset"), meta.get("direction"),
+                               meta.get("entry_time"), meta.get("raw_bar0_close"))})
             
             # NEXT STEP BALANCE CHECK — only after loss confirmed
             virtual_balance = state.get("funds_to_risk", 0) + state.get("daily_profit", 0)
@@ -4061,16 +4408,24 @@ async def strategy_loop():
                     state["current_stake"] = stake
 
                     # -----------------------------------------------------------
-                    # 3-LOSS PAUSE: after 3 consecutive losses, pause 60 seconds
-                    # then resume at the EXACT same step — no reset, no ladder
-                    # change.
+                    # REMOVED (2027-01-01): the old 3-LOSS PAUSE (after 3
+                    # consecutive losses, sleep 60s then resume at the same
+                    # step, no reset). Dropped per Dan's reasoning: every one
+                    # of these pauses landed immediately before vol_squeeze's
+                    # own turn (steps 3/6/9/12/15/18/21 — both the pause's
+                    # period and vol_squeeze's rotation slot are period-3 and
+                    # start in phase), and vol_squeeze already gates itself
+                    # with its own persistence+decisiveness filter. The flat
+                    # 60s delay was stacked in front of a turn that already
+                    # has its own, stricter wait built in, so it added a
+                    # delay without adding protection beyond what vol_squeeze
+                    # already does on its own.
+                    #
+                    # "consecutive_losses" itself is left exactly as before —
+                    # still incremented on every loss, still reset on every
+                    # win, still logged — only the >=3 pause action is gone,
+                    # so existing streak logging/analysis is unaffected.
                     # -----------------------------------------------------------
-                    if state.get("consecutive_losses", 0) >= 3:
-                        logging.warning(f"⏸️ 3 CONSECUTIVE LOSSES: Pausing 60s. Resuming at Step {state['current_step']} (no reset)...")
-                        state["consecutive_losses"] = 0
-                        await asyncio.sleep(60)
-                        logging.info(f"▶️ RESUMING: Back at Step {state['current_step']} | Stake: ${stake}")
-                        continue
 
                     in_cooldown = (current_time - state.get("last_trade_time", 0)) <= 15
 
@@ -4136,14 +4491,23 @@ async def strategy_loop():
                             # latest shadow read, exactly as before. Every
                             # time it comes back around again in that SAME
                             # chain, it now has to prove itself first: it
-                            # fires silently (a virtual trade, no money) and
-                            # only goes live once it's strung together
-                            # TM_CONFIRM_STREAK_NEEDED silent wins in a row —
-                            # resetting and retrying on any silent loss,
-                            # sitting out as long as it takes (the martingale
-                            # step just waits, see Dan's 2026-12-31 "it will
-                            # keep taking it till it wins 2 consecutively").
-                            # See _shadow_resolve_due()'s confirmation
+                            # fires silently (a virtual trade, no money).
+                            #
+                            # CHANGED (2027-01-02): previously needed
+                            # TM_CONFIRM_STREAK_NEEDED (2) consecutive silent
+                            # WINS before going live. Checked against 109
+                            # real tick_momentum(+confirm) shadow trades in
+                            # sequence — winning did NOT predict winning
+                            # again (45.1% win rate after 1 prior win, 45.5%
+                            # after 2, both below the 51.0% baseline; 22.2%
+                            # after 3), while LOSING did (57.4% after 1 prior
+                            # loss, 60.0% after 2). So this now goes live the
+                            # very next turn after a single silent LOSS
+                            # (tm_confirm_last_loss), instead of after two
+                            # silent wins — still sits out and keeps retrying
+                            # silently for as long as its silent reads keep
+                            # winning, just waiting for the opposite outcome
+                            # now. See _shadow_resolve_due()'s confirmation
                             # bookkeeping and _reset_recovery_turn_state().
                             tm_turn_count = state.setdefault("tm_chain_turn_count", {})
                             tm = state.get("shadow_tick_momentum_last", {}).get(asset_str)
@@ -4164,16 +4528,16 @@ async def strategy_loop():
                             elif state.get("tm_confirm_pending", {}).get(asset_str):
                                 pass  # a silent confirmation trade is still awaiting resolution — wait
                             elif tm_fresh:
-                                streak = state.get("tm_confirm_streak", {}).get(asset_str, 0)
-                                if streak >= TM_CONFIRM_STREAK_NEEDED:
+                                last_loss = state.get("tm_confirm_last_loss", {}).get(asset_str, False)
+                                if last_loss:
                                     signal = tm["direction"]
                                     htf_agreement = "recovery:tick_momentum"
                                     tm["used"] = True
-                                    state.setdefault("tm_confirm_streak", {})[asset_str] = 0
+                                    state.setdefault("tm_confirm_last_loss", {})[asset_str] = False
                                     tm_turn_count[asset_str] = tm_turn_count.get(asset_str, 0) + 1
                                     logging.info(
                                         f"🔁 TURN: tick_momentum's turn on {asset_str}, Step {step + 1} "
-                                        f"— confirmation streak met ({streak}/{TM_CONFIRM_STREAK_NEEDED}), firing live ({signal.upper()})."
+                                        f"— prior silent confirm came back a LOSS, firing live ({signal.upper()})."
                                     )
                                 else:
                                     tm["used"] = True
@@ -4181,12 +4545,32 @@ async def strategy_loop():
                                     entry_closed = entry_tf_state.get("closed") or []
                                     if entry_closed:
                                         state.setdefault("tm_confirm_pending", {})[asset_str] = True
+                                        # FIXED (2027-01-01): was time.time() — the machine's own
+                                        # wall clock — while _shadow_resolve_due() resolves trades
+                                        # against tick_time, the BROKER's own clock off the live tick
+                                        # feed (see on_live_tick()). Every other timestamp in this
+                                        # engine (bar tracking, session-pattern logging, the other
+                                        # shadow strategies) is built from tick_time, never
+                                        # time.time(), for exactly this reason. Mixing the two here
+                                        # meant that whenever the machine's clock and the broker's
+                                        # reported time drifted apart, this confirmation trade's
+                                        # expiry_time got stamped in the wrong clock entirely — so it
+                                        # could sit "pending" for however long it took the broker's
+                                        # own tick_time to catch up to that mistaken expiry, instead
+                                        # of resolving in ~duration seconds like it should (this is
+                                        # what produced the ~2-hour-stuck confirmations Dan caught in
+                                        # the 2027-01-01 afternoon run). Using the latest closed
+                                        # bar's own start time (broker-aligned, same clock
+                                        # _advance_bar_tracker() uses) instead keeps this trade's
+                                        # entry/expiry on the SAME clock as the resolution check.
+                                        entry_tf = entry_tf_state.get("tf", chart_tf)
+                                        broker_entry_time = entry_closed[-1]["start"] + entry_tf
                                         _shadow_fire("tick_momentum_confirm", asset_str, tm["direction"],
-                                                     entry_closed[-1]["close"], time.time(),
+                                                     entry_closed[-1]["close"], broker_entry_time,
                                                      state.get("duration", chart_tf))
                                         logging.info(
                                             f"🔁 TURN: tick_momentum's turn on {asset_str}, Step {step + 1} "
-                                            f"— confirmation streak {streak}/{TM_CONFIRM_STREAK_NEEDED}, firing silently instead of live."
+                                            f"— no silent loss to confirm against yet, firing silently instead of live."
                                         )
                         elif vol_squeeze_turn:
                             # vol_squeeze's turn (replaced wick_rejection,
@@ -4244,14 +4628,57 @@ async def strategy_loop():
                             if bar0_start is not None and bar0_start != last_seen:
                                 state["last_processed_bar"][asset_str] = bar0_start
 
+                                # DECEL-RATIO GATE (added 2027-01-02): checked
+                                # against 330 live main-turn trades, split by
+                                # bar0_decel_ratio quartile — win rate ran
+                                # 45.7% / 41.9% / 49.3% / 56.8% from lowest to
+                                # highest quartile, and bars where decel_ratio
+                                # landed exactly on 0 (the degenerate
+                                # first_half_move==0 case in
+                                # _compute_tick_stats(), not a meaningful
+                                # "neutral" read) won only 33.3% (n=21, but
+                                # consistent with the rest of the gradient).
+                                # decel_ratio>0 means bar0's second half moved
+                                # the SAME direction as its first half — a
+                                # clean, non-reversing continuation bar, which
+                                # is exactly the shape the HA pattern is
+                                # supposed to be catching. decel_ratio<=0
+                                # (negative = reversed mid-bar, or exactly 0 =
+                                # the degenerate case) no longer fires, on
+                                # EITHER of the real strategy's two turns
+                                # (step<2 plain, or turn_idx==2 blend below) —
+                                # this is a shared gate, not per-asset (Dan:
+                                # "don't separate assets here").
+                                raw_bar0_for_gate = (state.get("bar_tracker", {}).get(asset_str) or {}).get("closed") or []
+                                decel_ratio0 = (
+                                    (raw_bar0_for_gate[-1].get("tick_stats", {}) or {}).get("decel_ratio", 0.0)
+                                    if raw_bar0_for_gate else 0.0
+                                )
+                                decel_ok = decel_ratio0 > 0
+
+                                if not decel_ok and raw_signal:
+                                    logging.info(
+                                        f"🚧 DECEL GATE: HA said {raw_signal.upper()} on {asset_str} but bar0_decel_ratio "
+                                        f"({decel_ratio0}) <= 0 — skipping, bar didn't close cleanly enough."
+                                    )
+
                                 if step < 2:
-                                    if raw_signal:
+                                    if raw_signal and decel_ok:
                                         signal = raw_signal
                                         htf_agreement = "n/a"
                                 else:
-                                    ha_closed_list = (state.get("bar_tracker", {}).get(asset_str) or {}).get("ha_closed") or []
-                                    wick_dir = shadow_check_wick_rejection(ha_closed_list[-1]) if ha_closed_list else None
-                                    if raw_signal:
+                                    # CHANGED (2027-01-02): reads the RAW closed bar now, not the
+                                    # Heikin-Ashi one. Checked against live data — the HA bar's own
+                                    # smoothing (each bar's open/close averaged against the prior
+                                    # bar) compresses exactly the small-body/long-wick shape this
+                                    # check is looking for, so it was firing on only 13.4% of bars.
+                                    # The same check against the raw bar fires on 21.5% — same
+                                    # pattern definition, just read off data that hasn't been
+                                    # smoothed away. This was the reason the blend had gone 0-for-4
+                                    # live (always "n/a", HA alone, nothing to veto or add).
+                                    raw_closed_list = (state.get("bar_tracker", {}).get(asset_str) or {}).get("closed") or []
+                                    wick_dir = shadow_check_wick_rejection(raw_closed_list[-1]) if raw_closed_list else None
+                                    if raw_signal and decel_ok:
                                         if wick_dir and wick_dir != raw_signal:
                                             logging.info(
                                                 f"🧩 BLEND: HA said {raw_signal.upper()} on {asset_str} but bar0 shows a "
@@ -4352,6 +4779,29 @@ async def strategy_loop():
                                     ",".join(str(x) for x in asset_expirations) if asset_expirations else ""
                                 ),
                                 "duration_allowed": duration_allowed,
+                                # --- Early-tick agreement (added 2027-01-02) ---
+                                # Computed now, at signal/entry time (not at resolution
+                                # time, where this dict gets spread into the final
+                                # logged row) — same broker-aligned "now" anchor as the
+                                # tick_momentum_confirm clock fix (the latest closed raw
+                                # bar's own start+tf), never time.time(), so this stays
+                                # on the same clock _early_tick_agreement()'s tick buffer
+                                # is built from.
+                                "early_tick_agree": _early_tick_agreement(
+                                    asset_str, executed_signal, raw_bar0["start"] + chart_tf
+                                ),
+                                # --- Post-entry agreement (added 2027-01-02, per Dan) ---
+                                # Stored here at signal/entry time so it survives through
+                                # to resolution (this dict gets spread into the final
+                                # logged row via **meta) — the actual POST_ENTRY check
+                                # itself can't run yet at this point (the 3 seconds it
+                                # needs haven't happened), so only the broker-aligned
+                                # entry_time gets recorded now; _post_entry_agreement()
+                                # is called later, at resolution (see the 6
+                                # log_trade_csv({**meta, ...}) call sites), once real
+                                # tick data exists for entry_time+3s. Same clock as
+                                # early_tick_agree's anchor.
+                                "entry_time": raw_bar0["start"] + chart_tf,
                             }
 
                             placed = await place_new_order(asset_str, stake, executed_signal, meta=trade_meta)
@@ -4573,7 +5023,7 @@ async def handle_request(request):
             state["last_processed_bar_vol"] = {}
             state["vol_squeeze_persist_count"] = {}
             state["tm_chain_turn_count"] = {}
-            state["tm_confirm_streak"] = {}
+            state["tm_confirm_last_loss"] = {}
             state["tm_confirm_pending"] = {}
 
             # --- RESTART RECOVERY ---
